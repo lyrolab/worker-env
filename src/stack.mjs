@@ -179,7 +179,7 @@ function startOrder(definitions, names) {
 // a repair never scales running replicas down. `--wait` fails on a one-shot
 // that exits, so a one-shot runs without it, then is waited for when a
 // dependent needs it to complete.
-function startServices(dir, stack, definitions, names, portless) {
+function startServices(dir, stack, definitions, names, portless, started) {
   const conditions = (name) =>
     names.map((other) => dependsOn(definitions[other])[name]?.condition)
   for (const name of startOrder(definitions, names)) {
@@ -214,6 +214,7 @@ function startServices(dir, stack, definitions, names, portless) {
           `Shared ${name} did not complete: ${done.stdout || done.stderr}`,
         )
     }
+    started(name)
   }
 }
 
@@ -272,6 +273,8 @@ const containers = (stack, service, filters = []) =>
     `label=com.docker.compose.project=${stack.project}`,
     "--filter",
     `label=com.docker.compose.service=${service}`,
+    "--filter",
+    "label=com.docker.compose.oneoff=False",
     ...filters.flatMap((filter) => ["--filter", filter]),
     "--format",
     '{{.Label "com.docker.compose.config-hash"}}',
@@ -329,14 +332,30 @@ export async function inspectStack(dir, stack) {
     const uids = [...new Set(ports.flatMap(({ port }) => listenerUids(port)))]
     if (uids.length === 1) served[service] = uids[0]
   }
+  // A one-shot that a down service needs to complete runs again unless it
+  // already exited 0 here: a retry never skips a failed initializer.
+  const completed = (service) =>
+    containers(stack, service, ["status=exited", "exited=0"]).length > 0
+  const unhealthyHere = (service) =>
+    containers(stack, service, ["status=running", "health=unhealthy"]).length >
+    0
   for (let grew = true; grew;) {
     grew = false
-    for (const service of portless) {
+    for (const service of Object.keys(services)) {
       if (down.has(service)) continue
-      const needs = Object.keys(services[service].depends_on ?? {})
-      const starts = needs.length
-        ? needs.some((need) => down.has(need))
-        : !containers(stack, service, ["status=running"]).length
+      const neededToComplete = [...down].some(
+        (other) =>
+          dependsOn(services[other])[service]?.condition ===
+          "service_completed_successfully",
+      )
+      let starts = neededToComplete && !completed(service)
+      if (!starts && portless.includes(service)) {
+        const needs = Object.keys(dependsOn(services[service]))
+        starts = needs.length
+          ? needs.some((need) => down.has(need))
+          : !containers(stack, service, ["status=running"]).length ||
+            unhealthyHere(service)
+      }
       if (starts) {
         down.add(service)
         grew = true
@@ -397,7 +416,10 @@ export function recordOwners(dir, served, log = console.log) {
     const record = readJson(file)
     for (const [service, uid] of Object.entries(served))
       record[service] = { uid, at }
-    writeFileSync(`${file}.tmp`, `${JSON.stringify(record)}\n`, { mode: 0o644 })
+    // Every user must read it whatever the umask, or another user would see
+    // no owner and start an empty copy.
+    writeFileSync(`${file}.tmp`, `${JSON.stringify(record)}\n`)
+    chmodSync(`${file}.tmp`, 0o644)
     renameSync(`${file}.tmp`, file)
   } catch (error) {
     log(
@@ -487,7 +509,10 @@ export async function ensureStack({
         `Starting shared ${down.join(", ")} from ${stack.ref} (${sha.slice(0, 9)})`,
       )
       try {
-        startServices(dir, stack, definitions, down, portless)
+        startServices(dir, stack, definitions, down, portless, (name) => {
+          if (!portless.includes(name))
+            recordOwners(owners, { [name]: process.getuid?.() ?? 0 }, log)
+        })
       } catch (error) {
         const again = await inspectStack(dir, stack)
         const takenElsewhere = down.every(

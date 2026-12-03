@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   statSync,
@@ -243,6 +244,18 @@ test("recording owners opens only the directories it creates", () => {
   assert.equal(statSync(home).mode & 0o7777, 0o755)
   assert.equal(statSync(join(home, "owners")).mode & 0o7777, 0o1777)
   assert.equal(statSync(dir).mode & 0o7777, 0o1777)
+})
+
+test("an owner record is readable by every user whatever the umask", () => {
+  const dir = join(tempDir(), "my-app")
+  const previous = process.umask(0o077)
+  try {
+    recordOwners(dir, { db: 1101 }, () => {})
+  } finally {
+    process.umask(previous)
+  }
+  const [file] = readdirSync(dir)
+  assert.equal(statSync(join(dir, file)).mode & 0o777, 0o644)
 })
 
 test("each user's record is its own file, and the latest observation wins", () => {
@@ -520,6 +533,44 @@ describe(
       ])
       await run()
       assert.deepEqual(states("init"), ["exited"])
+      assert.deepEqual(states("web"), ["running"])
+    })
+
+    test("a retry runs a failed one-shot again before the service that needs it", async () => {
+      const db = await freePort()
+      const web = await freePort()
+      const { run, dir } = await setup([
+        "services:",
+        "  db:",
+        "    image: busybox:1.36",
+        "    command: httpd -f -p 80",
+        "    stop_grace_period: 1s",
+        "    ports:",
+        `      - "127.0.0.1:${db}:80"`,
+        "  init:",
+        "    image: busybox:1.36",
+        "    command: sh -c 'test -f /flag/ok'",
+        "    volumes:",
+        "      - ./flag:/flag",
+        "    depends_on: [db]",
+        "  web:",
+        "    image: busybox:1.36",
+        "    command: httpd -f -p 80",
+        "    stop_grace_period: 1s",
+        "    depends_on:",
+        "      init:",
+        "        condition: service_completed_successfully",
+        "    ports:",
+        `      - "127.0.0.1:${web}:80"`,
+      ])
+      await assert.rejects(run(), /Shared init did not complete/)
+      assert.deepEqual(states("web"), [])
+      assert.deepEqual(states("db"), ["running"])
+      await assert.rejects(run(), /Shared init did not complete/)
+      assert.deepEqual(states("web"), [], "never started past a failed init")
+      mkdirSync(join(dir, "flag"), { recursive: true })
+      writeFileSync(join(dir, "flag", "ok"), "")
+      await run()
       assert.deepEqual(states("web"), ["running"])
     })
 
