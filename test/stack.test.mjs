@@ -49,8 +49,10 @@ function git(cwd, ...args) {
 }
 
 function commit(repo, files) {
-  for (const [name, text] of Object.entries(files))
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(repo, name)), { recursive: true })
     writeFileSync(join(repo, name), text)
+  }
   git(repo, "add", ".")
   git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "c")
   return git(repo, "rev-parse", "HEAD")
@@ -482,9 +484,9 @@ describe(
       }
     })
 
-    const setup = async (lines) => {
+    const setup = async (lines, files = {}) => {
       const { origin, clone } = repos()
-      commit(origin, { "compose.yml": [...lines, ""].join("\n") })
+      commit(origin, { "compose.yml": [...lines, ""].join("\n"), ...files })
       const cache = tempDir()
       const stack = { compose: "compose.yml", project, ref: "origin/main" }
       const env = { XDG_CACHE_HOME: cache, WORKER_ENV_STACK_OWNERS_DIR: cache }
@@ -543,30 +545,34 @@ describe(
     test("a retry runs a failed one-shot again before the service that needs it", async () => {
       const db = await freePort()
       const web = await freePort()
-      const { run, dir } = await setup([
-        "services:",
-        "  db:",
-        "    image: busybox:1.36",
-        "    command: httpd -f -p 80",
-        "    stop_grace_period: 1s",
-        "    ports:",
-        `      - "127.0.0.1:${db}:80"`,
-        "  init:",
-        "    image: busybox:1.36",
-        "    command: sh -c 'test -f /flag/ok'",
-        "    volumes:",
-        "      - ./flag:/flag",
-        "    depends_on: [db]",
-        "  web:",
-        "    image: busybox:1.36",
-        "    command: httpd -f -p 80",
-        "    stop_grace_period: 1s",
-        "    depends_on:",
-        "      init:",
-        "        condition: service_completed_successfully",
-        "    ports:",
-        `      - "127.0.0.1:${web}:80"`,
-      ])
+      const { run, dir } = await setup(
+        [
+          "services:",
+          "  db:",
+          "    image: busybox:1.36",
+          "    command: httpd -f -p 80",
+          "    stop_grace_period: 1s",
+          "    ports:",
+          `      - "127.0.0.1:${db}:80"`,
+          "  init:",
+          "    image: busybox:1.36",
+          "    command: sh -c 'test -f /flag/ok'",
+          "    volumes:",
+          "      - ./flag:/flag",
+          "    depends_on: [db]",
+          "  web:",
+          "    image: busybox:1.36",
+          "    command: httpd -f -p 80",
+          "    stop_grace_period: 1s",
+          "    depends_on:",
+          "      init:",
+          "        condition: service_completed_successfully",
+          "    ports:",
+          `      - "127.0.0.1:${web}:80"`,
+        ],
+        // Committed, or a rootful daemon would create the directory as root.
+        { "flag/.keep": "" },
+      )
       await assert.rejects(run(), /Shared init did not complete/)
       assert.deepEqual(states("web"), [])
       assert.deepEqual(states("db"), ["running"])

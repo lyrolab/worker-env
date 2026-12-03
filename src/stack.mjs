@@ -15,7 +15,7 @@ import {
 import { randomBytes } from "node:crypto"
 import { connect } from "node:net"
 import { dirname, join } from "node:path"
-import { capture } from "./process.mjs"
+import { capture, sleep } from "./process.mjs"
 import { VerifyError, acquire, cacheDir } from "./verify.mjs"
 
 export class StackError extends Error {}
@@ -180,7 +180,45 @@ function startOrder(definitions, names) {
 // a repair never scales running replicas down. `--wait` fails on a one-shot
 // that exits, so a one-shot runs without it, then is waited for when a
 // dependent needs it to complete.
-function startServices(dir, stack, definitions, names, portless, started) {
+// `docker compose wait` loses a container that already exited on some Compose
+// versions, so the exit codes are read from Docker itself.
+async function waitForExit(stack, name, timeoutMs = 600_000) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const states = capture("docker", [
+      "ps",
+      "--all",
+      "--filter",
+      `label=com.docker.compose.project=${stack.project}`,
+      "--filter",
+      `label=com.docker.compose.service=${name}`,
+      "--filter",
+      "label=com.docker.compose.oneoff=False",
+      "--format",
+      "{{.State}} {{.Status}}",
+    ])
+      .stdout.split("\n")
+      .filter(Boolean)
+    if (states.length && states.every((state) => state.startsWith("exited"))) {
+      const failed = states.find((state) => !/\(0\)/.test(state))
+      if (failed)
+        throw new StackError(`Shared ${name} did not complete: ${failed}`)
+      return
+    }
+    if (Date.now() > deadline)
+      throw new StackError(`Shared ${name} did not complete in ${timeoutMs} ms`)
+    await sleep(250)
+  }
+}
+
+async function startServices(
+  dir,
+  stack,
+  definitions,
+  names,
+  portless,
+  started,
+) {
   const conditions = (name) =>
     names.map((other) => dependsOn(definitions[other])[name]?.condition)
   for (const name of startOrder(definitions, names)) {
@@ -208,13 +246,7 @@ function startServices(dir, stack, definitions, names, portless, started) {
       throw new StackError(
         `docker compose up ${name} failed for the shared stack:\n${result.stderr}`,
       )
-    if (completes) {
-      const done = compose(dir, stack, ["wait", name], 600_000)
-      if (!done.ok)
-        throw new StackError(
-          `Shared ${name} did not complete: ${done.stdout || done.stderr}`,
-        )
-    }
+    if (completes) await waitForExit(stack, name)
     started(name)
   }
 }
@@ -523,7 +555,7 @@ export async function ensureStack({
         `Starting shared ${down.join(", ")} from ${stack.ref} (${sha.slice(0, 9)})`,
       )
       try {
-        startServices(dir, stack, definitions, down, portless, (name) => {
+        await startServices(dir, stack, definitions, down, portless, (name) => {
           if (!portless.includes(name))
             recordOwners(owners, { [name]: process.getuid?.() ?? 0 }, log)
         })
