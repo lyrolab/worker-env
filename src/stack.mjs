@@ -8,6 +8,8 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  renameSync,
+  statSync,
   writeFileSync,
 } from "node:fs"
 import { connect } from "node:net"
@@ -30,11 +32,8 @@ export const stackDir = (project, env = process.env) =>
 
 // Who serves each service, shared by every user of the host: when a service is
 // down, its data lives in the daemon that last ran it.
-export const ownersFile = (project, env = process.env) =>
-  join(
-    env.WORKER_ENV_STACK_OWNERS_DIR ?? "/var/tmp/worker-env/stacks",
-    `${project}.json`,
-  )
+export const ownersDir = (project, env = process.env) =>
+  join(env.WORKER_ENV_STACK_OWNERS_DIR ?? "/var/tmp/worker-env/stacks", project)
 
 // One `worker up` at a time per stack, through the kernel lock `worker verify`
 // uses, so a dead holder never leaves a stale lock behind.
@@ -57,19 +56,20 @@ export async function withStackLock(lock, run, waitSeconds = 30 * 60) {
 }
 
 // `git@host:org/repo.git`, `ssh://git@host/org/repo` and
-// `https://host/org/repo` name the same repository.
+// `https://host/org/repo` name the same repository; another port or another
+// path case is another repository.
 export function remoteKey(url) {
   const text = url
     .trim()
     .replace(/\/+$/, "")
     .replace(/\.git$/, "")
   const scp = /^[^@/]+@([^:/]+):(.+)$/.exec(text)
-  if (scp) return `${scp[1]}/${scp[2]}`.toLowerCase()
+  if (scp) return `${scp[1].toLowerCase()}/${scp[2].replace(/^\/+/, "")}`
   if (!URL.canParse(text)) return text
   const parsed = new URL(text)
-  return parsed.protocol === "file:"
-    ? parsed.pathname
-    : `${parsed.hostname}${parsed.pathname}`.toLowerCase()
+  if (parsed.protocol === "file:") return parsed.pathname
+  const port = parsed.port ? `:${parsed.port}` : ""
+  return `${parsed.hostname.toLowerCase()}${port}/${parsed.pathname.replace(/^\/+/, "")}`
 }
 
 function remoteBranch(root, ref) {
@@ -91,6 +91,10 @@ function remoteBranch(root, ref) {
 export function syncStack(root, dir, ref, log = console.log) {
   const { url, branch } = remoteBranch(root, ref)
   const fresh = !existsSync(join(dir, ".git"))
+  if (!fresh && !statSync(join(dir, ".git")).isDirectory())
+    throw new StackError(
+      `${dir} is a linked git worktree, not a clone of its own; move it away so worker-env can clone the stack there`,
+    )
   if (fresh) {
     if (existsSync(dir) && readdirSync(dir).length)
       throw new StackError(
@@ -155,30 +159,61 @@ function compose(dir, { project, compose: file }, args) {
   )
 }
 
-// `--wait` fails on a one-shot that exits, so services without ports start
-// without it, after the others are healthy.
-function composeUp(dir, stack, services, portless) {
-  const groups = [
-    [
-      services.filter((service) => !portless.includes(service)),
-      ["--wait", "--wait-timeout", "600"],
-    ],
-    [services.filter((service) => portless.includes(service)), []],
-  ]
-  for (const [names, wait] of groups) {
-    if (!names.length) continue
+const dependsOn = (definition) => definition.depends_on ?? {}
+
+// Dependencies first; `names` only, since `--no-deps` starts nothing else.
+function startOrder(definitions, names) {
+  const ordered = []
+  const visit = (name, path = []) => {
+    if (ordered.includes(name) || path.includes(name)) return
+    for (const need of Object.keys(dependsOn(definitions[name])))
+      if (names.includes(need)) visit(need, [...path, name])
+    ordered.push(name)
+  }
+  for (const name of names) visit(name)
+  return ordered
+}
+
+// One service at a time, in dependency order, honoring the conditions its
+// dependents wait for. A service whose containers exist keeps their count, so
+// a repair never scales running replicas down. `--wait` fails on a one-shot
+// that exits, so a one-shot runs without it, then is waited for when a
+// dependent needs it to complete.
+function startServices(dir, stack, definitions, names, portless) {
+  const conditions = (name) =>
+    names.map((other) => dependsOn(definitions[other])[name]?.condition)
+  for (const name of startOrder(definitions, names)) {
+    const needed = conditions(name)
+    const completes = needed.includes("service_completed_successfully")
+    const waits =
+      !completes &&
+      (!portless.includes(name) ||
+        definitions[name].healthcheck !== undefined ||
+        needed.includes("service_healthy"))
+    const existing = containers(stack, name).length
+    const replicas = definitions[name].deploy?.replicas ?? 1
     const result = compose(dir, stack, [
       "up",
       "--detach",
       "--no-recreate",
       "--no-deps",
-      ...wait,
-      ...names,
+      ...(waits ? ["--wait", "--wait-timeout", "600"] : []),
+      ...(existing
+        ? ["--scale", `${name}=${Math.max(existing, replicas)}`]
+        : []),
+      name,
     ])
     if (!result.ok)
       throw new StackError(
-        `docker compose up failed for the shared stack:\n${result.stderr}`,
+        `docker compose up ${name} failed for the shared stack:\n${result.stderr}`,
       )
+    if (completes) {
+      const done = compose(dir, stack, ["wait", name])
+      if (!done.ok)
+        throw new StackError(
+          `Shared ${name} did not complete: ${done.stdout || done.stderr}`,
+        )
+    }
   }
 }
 
@@ -276,7 +311,12 @@ export async function inspectStack(dir, stack) {
     const open = await Promise.all(
       ports.map(({ port, host }) => portOpen(port, host)),
     )
-    if (!open.every(Boolean)) {
+    const unhealthy =
+      containers(stack, service, ["status=running", "health=unhealthy"])
+        .length > 0 ||
+      containers(stack, service, ["status=running", "health=starting"]).length >
+        0
+    if (!open.every(Boolean) || unhealthy) {
       down.add(service)
       continue
     }
@@ -307,6 +347,7 @@ export async function inspectStack(dir, stack) {
     down: Object.keys(services).filter((service) => down.has(service)),
     served,
     portless,
+    definitions: services,
   }
 }
 
@@ -321,31 +362,48 @@ const readJson = (file) => {
   }
 }
 
-// Best effort: the file lives in a directory every user may write to.
-export function recordOwners(file, served) {
-  if (!Object.keys(served).length) return
+// Every user writes only its own record, `<uid>.json`, so no user ever writes
+// a file another one owns (which `fs.protected_regular` forbids in a shared
+// directory). The latest observation of a service wins.
+export function readOwners(dir) {
+  let files = []
   try {
-    const owners = readJson(file)
-    if (
-      Object.entries(served).every(([service, uid]) => owners[service] === uid)
-    )
-      return
+    files = readdirSync(dir).filter((file) => /^\d+\.json$/.test(file))
+  } catch {}
+  const latest = {}
+  for (const file of files)
+    for (const [service, seen] of Object.entries(readJson(join(dir, file))))
+      if (!latest[service] || seen.at > latest[service].at)
+        latest[service] = seen
+  return Object.fromEntries(
+    Object.entries(latest).map(([service, { uid }]) => [service, uid]),
+  )
+}
+
+export function recordOwners(dir, served, log = console.log) {
+  if (!Object.keys(served).length) return
+  const me = process.getuid?.() ?? 0
+  const file = join(dir, `${me}.json`)
+  const at = new Date().toISOString()
+  try {
     // Only directories created here become writable by everyone, never an
     // existing one such as a home directory.
-    const parent = dirname(file)
-    const created = mkdirSync(parent, { recursive: true })
+    const created = mkdirSync(dir, { recursive: true })
     if (created)
-      for (let dir = parent; ; dir = dirname(dir)) {
-        try {
-          chmodSync(dir, 0o1777)
-        } catch {}
-        if (dir === created) break
+      for (let current = dir; ; current = dirname(current)) {
+        chmodSync(current, 0o1777)
+        if (current === created) break
       }
-    writeFileSync(file, `${JSON.stringify({ ...owners, ...served })}\n`)
-    try {
-      chmodSync(file, 0o666)
-    } catch {}
-  } catch {}
+    const record = readJson(file)
+    for (const [service, uid] of Object.entries(served))
+      record[service] = { uid, at }
+    writeFileSync(`${file}.tmp`, `${JSON.stringify(record)}\n`, { mode: 0o644 })
+    renameSync(`${file}.tmp`, file)
+  } catch (error) {
+    log(
+      `Could not record who serves the shared stack in ${dir}: ${error.message}`,
+    )
+  }
 }
 
 // Down services whose data lives in another user's daemon: they last ran
@@ -401,21 +459,24 @@ export async function ensureStack({
   env = process.env,
 }) {
   const dir = stackDir(stack.project, env)
-  const owners = ownersFile(stack.project, env)
+  const owners = ownersDir(stack.project, env)
   return withStackLock(`${dir}.lock`, async () => {
     const sha = syncStack(root, dir, stack.ref, log)
-    const { down, served, portless } = await inspectStack(dir, stack)
-    recordOwners(owners, served)
+    const { down, served, portless, definitions } = await inspectStack(
+      dir,
+      stack,
+    )
+    recordOwners(owners, served, log)
     if (down.length) {
       const me = process.getuid?.()
       const away = elsewhere({
         down,
-        owners: readJson(owners),
+        owners: readOwners(owners),
         me,
         hasContainer: (service) => ran(stack, service),
       })
       if (away.length && env.WORKER_ENV_STACK_TAKEOVER !== "1") {
-        const users = [...new Set(away.map((s) => readJson(owners)[s]))]
+        const users = [...new Set(away.map((s) => readOwners(owners)[s]))]
           .map(userName)
           .join(", ")
         throw new StackError(
@@ -426,7 +487,7 @@ export async function ensureStack({
         `Starting shared ${down.join(", ")} from ${stack.ref} (${sha.slice(0, 9)})`,
       )
       try {
-        composeUp(dir, stack, down, portless)
+        startServices(dir, stack, definitions, down, portless)
       } catch (error) {
         const again = await inspectStack(dir, stack)
         const takenElsewhere = down.every(
@@ -439,7 +500,7 @@ export async function ensureStack({
         if (!takenElsewhere) throw error
         log(`Another user started ${down.join(", ")} meanwhile`)
       }
-      recordOwners(owners, (await inspectStack(dir, stack)).served)
+      recordOwners(owners, (await inspectStack(dir, stack)).served, log)
     }
     const drifted = driftedServices(dir, stack)
     if (drifted.length)

@@ -14,7 +14,7 @@ import { spawn } from "node:child_process"
 import { once } from "node:events"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { after, beforeEach, describe, test } from "node:test"
 import { capture, freePort } from "../src/process.mjs"
 import {
@@ -22,6 +22,7 @@ import {
   elsewhere,
   ensureStack,
   listenerUids,
+  readOwners,
   recordOwners,
   remoteKey,
   servicesDown,
@@ -149,11 +150,27 @@ describe("syncStack", () => {
     )
   })
 
+  test("refuses a linked worktree in place of a clone", () => {
+    const { clone } = repos()
+    const dir = stack()
+    mkdirSync(dirname(dir), { recursive: true })
+    git(clone, "worktree", "add", "-q", "--detach", dir)
+    assert.throws(
+      () => syncStack(clone, dir, "origin/main", () => {}),
+      /is a linked git worktree/,
+    )
+  })
+
   test("names one repository whatever the URL form", () => {
     const key = remoteKey("https://github.com/lyrolab/cotto")
     assert.equal(remoteKey("git@github.com:lyrolab/cotto.git"), key)
     assert.equal(remoteKey("ssh://git@github.com/lyrolab/cotto.git"), key)
-    assert.equal(remoteKey("https://github.com/LyroLab/Cotto/"), key)
+    assert.equal(remoteKey("https://GitHub.com/lyrolab/cotto/"), key)
+    assert.notEqual(remoteKey("https://github.com/LyroLab/Cotto"), key)
+    assert.notEqual(
+      remoteKey("ssh://git@github.com:2222/lyrolab/cotto.git"),
+      remoteKey("ssh://git@github.com/lyrolab/cotto.git"),
+    )
     assert.notEqual(remoteKey("https://github.com/lyrolab/tasks"), key)
   })
 })
@@ -219,16 +236,39 @@ test("a down service whose data lives in another user's daemon is not started he
 test("recording owners opens only the directories it creates", () => {
   const home = tempDir()
   chmodSync(home, 0o755)
-  const file = join(home, "owners", "stacks", "my-app.json")
-  recordOwners(file, { db: 1101 })
-  recordOwners(file, { cache: 1004 })
-  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {
-    db: 1101,
-    cache: 1004,
-  })
+  const dir = join(home, "owners", "my-app")
+  recordOwners(dir, { db: 1101 }, () => {})
+  recordOwners(dir, { cache: 1004 }, () => {})
+  assert.deepEqual(readOwners(dir), { db: 1101, cache: 1004 })
   assert.equal(statSync(home).mode & 0o7777, 0o755)
   assert.equal(statSync(join(home, "owners")).mode & 0o7777, 0o1777)
-  assert.equal(statSync(join(home, "owners", "stacks")).mode & 0o7777, 0o1777)
+  assert.equal(statSync(dir).mode & 0o7777, 0o1777)
+})
+
+test("each user's record is its own file, and the latest observation wins", () => {
+  const dir = tempDir()
+  writeFileSync(
+    join(dir, "1101.json"),
+    JSON.stringify({
+      db: { uid: 1101, at: "2026-12-01T00:00:00.000Z" },
+      cache: { uid: 1101, at: "2026-12-03T00:00:00.000Z" },
+    }),
+  )
+  writeFileSync(
+    join(dir, "1004.json"),
+    JSON.stringify({ db: { uid: 1004, at: "2026-12-02T00:00:00.000Z" } }),
+  )
+  writeFileSync(join(dir, "notes.txt"), "ignored")
+  assert.deepEqual(readOwners(dir), { db: 1004, cache: 1101 })
+  assert.deepEqual(readOwners(join(dir, "missing")), {})
+})
+
+test("a record that cannot be written is reported", () => {
+  const file = join(tempDir(), "file")
+  writeFileSync(file, "")
+  const logs = []
+  recordOwners(join(file, "my-app"), { db: 1 }, (line) => logs.push(line))
+  assert.match(logs[0], /Could not record who serves the shared stack/)
 })
 
 test("finds the user listening on a port", async () => {
@@ -433,6 +473,121 @@ describe(
         ).stdout
         if (ids) docker("rm", "--force", ...ids.split("\n"))
       }
+    })
+
+    const setup = async (lines) => {
+      const { origin, clone } = repos()
+      commit(origin, { "compose.yml": [...lines, ""].join("\n") })
+      const cache = tempDir()
+      const stack = { compose: "compose.yml", project, ref: "origin/main" }
+      const env = { XDG_CACHE_HOME: cache, WORKER_ENV_STACK_OWNERS_DIR: cache }
+      return {
+        stack,
+        dir: stackDir(project, env),
+        run: () => ensureStack({ root: clone, stack, log: () => {}, env }),
+      }
+    }
+    const states = (service) =>
+      docker(
+        "ps",
+        "--all",
+        "--filter",
+        `label=com.docker.compose.project=${project}`,
+        "--filter",
+        `label=com.docker.compose.service=${service}`,
+        "--format",
+        "{{.State}}",
+      )
+        .stdout.split("\n")
+        .filter(Boolean)
+
+    test("runs a one-shot to completion before the service that needs it", async () => {
+      const port = await freePort()
+      const { run } = await setup([
+        "services:",
+        "  init:",
+        "    image: busybox:1.36",
+        '    command: "true"',
+        "  web:",
+        "    image: busybox:1.36",
+        "    command: httpd -f -p 80",
+        "    stop_grace_period: 1s",
+        "    depends_on:",
+        "      init:",
+        "        condition: service_completed_successfully",
+        "    ports:",
+        `      - "127.0.0.1:${port}:80"`,
+      ])
+      await run()
+      assert.deepEqual(states("init"), ["exited"])
+      assert.deepEqual(states("web"), ["running"])
+    })
+
+    test("a repair keeps the replicas a service runs", async () => {
+      const port = await freePort()
+      const { run, dir, stack } = await setup([
+        "services:",
+        "  db:",
+        "    image: busybox:1.36",
+        "    command: httpd -f -p 80",
+        "    stop_grace_period: 1s",
+        "    ports:",
+        `      - "127.0.0.1:${port}:80"`,
+        "  worker:",
+        "    image: busybox:1.36",
+        "    command: sleep 3600",
+        "    stop_grace_period: 1s",
+        "    depends_on: [db]",
+      ])
+      await run()
+      const scaled = capture("docker", [
+        "compose",
+        "-p",
+        project,
+        "-f",
+        join(dir, stack.compose),
+        "up",
+        "--detach",
+        "--no-deps",
+        "--scale",
+        "worker=2",
+        "worker",
+      ])
+      assert.ok(scaled.ok, scaled.stderr)
+      docker(
+        "stop",
+        ...docker(
+          "ps",
+          "--quiet",
+          "--filter",
+          `label=com.docker.compose.project=${project}`,
+          "--filter",
+          "label=com.docker.compose.service=db",
+        ).stdout.split("\n"),
+      )
+      await run()
+      assert.deepEqual(states("db"), ["running"])
+      assert.deepEqual(states("worker"), ["running", "running"])
+    })
+
+    test("never accepts a container of this daemon that fails its health check", async () => {
+      const port = await freePort()
+      const { run } = await setup([
+        "services:",
+        "  web:",
+        "    image: busybox:1.36",
+        "    command: httpd -f -p 80",
+        "    stop_grace_period: 1s",
+        "    ports:",
+        `      - "127.0.0.1:${port}:80"`,
+        "    healthcheck:",
+        '      test: ["CMD", "false"]',
+        "      interval: 1s",
+        "      retries: 1",
+        "      start_period: 0s",
+      ])
+      await assert.rejects(run(), /failed for the shared stack/)
+      await assert.rejects(run(), /failed for the shared stack/)
     })
 
     test("leaves a service alone when something else serves its ports", async () => {
