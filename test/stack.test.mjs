@@ -272,6 +272,8 @@ test("each user's record is its own file, and the latest observation wins", () =
     JSON.stringify({ db: { uid: 1004, at: "2026-12-02T00:00:00.000Z" } }),
   )
   writeFileSync(join(dir, "notes.txt"), "ignored")
+  writeFileSync(join(dir, "1.json"), "null")
+  writeFileSync(join(dir, "2.json"), JSON.stringify({ db: null, cache: {} }))
   assert.deepEqual(readOwners(dir), { db: 1004, cache: 1101 })
   assert.deepEqual(readOwners(join(dir, "missing")), {})
 })
@@ -331,18 +333,10 @@ describe(
         `label=com.docker.compose.project=${project}`,
       ).stdout
       if (ids) docker("rm", "--force", ...ids.split("\n"))
+      docker("network", "rm", `${project}_default`)
     }
     beforeEach(removeProject)
-    after(() => {
-      const ids = docker(
-        "ps",
-        "--all",
-        "--quiet",
-        "--filter",
-        `label=com.docker.compose.project=${project}`,
-      ).stdout
-      if (ids) docker("rm", "--force", ...ids.split("\n"))
-    })
+    after(removeProject)
 
     test("creates and restarts the stack, and reports drift without recreating", async () => {
       const { origin, clone } = repos()
@@ -534,6 +528,16 @@ describe(
       await run()
       assert.deepEqual(states("init"), ["exited"])
       assert.deepEqual(states("web"), ["running"])
+      const startedAt = () =>
+        docker(
+          "inspect",
+          "--format",
+          "{{.State.StartedAt}}",
+          `${project}-init-1`,
+        ).stdout
+      const first = startedAt()
+      await run()
+      assert.equal(startedAt(), first, "a completed one-shot is not run again")
     })
 
     test("a retry runs a failed one-shot again before the service that needs it", async () => {

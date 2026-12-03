@@ -12,6 +12,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs"
+import { randomBytes } from "node:crypto"
 import { connect } from "node:net"
 import { dirname, join } from "node:path"
 import { capture } from "./process.mjs"
@@ -151,11 +152,11 @@ export function syncStack(root, dir, ref, log = console.log) {
   return sha.stdout
 }
 
-function compose(dir, { project, compose: file }, args) {
+function compose(dir, { project, compose: file }, args, timeout) {
   return capture(
     "docker",
     ["compose", "-p", project, "-f", join(dir, file), ...args],
-    { cwd: dir },
+    { cwd: dir, timeout },
   )
 }
 
@@ -208,7 +209,7 @@ function startServices(dir, stack, definitions, names, portless, started) {
         `docker compose up ${name} failed for the shared stack:\n${result.stderr}`,
       )
     if (completes) {
-      const done = compose(dir, stack, ["wait", name])
+      const done = compose(dir, stack, ["wait", name], 600_000)
       if (!done.ok)
         throw new StackError(
           `Shared ${name} did not complete: ${done.stdout || done.stderr}`,
@@ -353,7 +354,8 @@ export async function inspectStack(dir, stack) {
         const needs = Object.keys(dependsOn(services[service]))
         starts = needs.length
           ? needs.some((need) => down.has(need))
-          : !containers(stack, service, ["status=running"]).length ||
+          : (!containers(stack, service, ["status=running"]).length &&
+              !completed(service)) ||
             unhealthyHere(service)
       }
       if (starts) {
@@ -390,10 +392,17 @@ export function readOwners(dir) {
     files = readdirSync(dir).filter((file) => /^\d+\.json$/.test(file))
   } catch {}
   const latest = {}
-  for (const file of files)
-    for (const [service, seen] of Object.entries(readJson(join(dir, file))))
-      if (!latest[service] || seen.at > latest[service].at)
+  for (const file of files) {
+    const record = readJson(join(dir, file))
+    if (typeof record !== "object" || record === null) continue
+    for (const [service, seen] of Object.entries(record))
+      if (
+        Number.isInteger(seen?.uid) &&
+        typeof seen.at === "string" &&
+        (!latest[service] || seen.at > latest[service].at)
+      )
         latest[service] = seen
+  }
   return Object.fromEntries(
     Object.entries(latest).map(([service, { uid }]) => [service, uid]),
   )
@@ -413,14 +422,19 @@ export function recordOwners(dir, served, log = console.log) {
         chmodSync(current, 0o1777)
         if (current === created) break
       }
-    const record = readJson(file)
+    const existing = readJson(file)
+    const record =
+      typeof existing === "object" && existing !== null ? existing : {}
     for (const [service, uid] of Object.entries(served))
       record[service] = { uid, at }
     // Every user must read it whatever the umask, or another user would see
     // no owner and start an empty copy.
-    writeFileSync(`${file}.tmp`, `${JSON.stringify(record)}\n`)
-    chmodSync(`${file}.tmp`, 0o644)
-    renameSync(`${file}.tmp`, file)
+    // A fresh name opened exclusively: a link another user planted is never
+    // followed.
+    const temporary = `${file}.${randomBytes(6).toString("hex")}.tmp`
+    writeFileSync(temporary, `${JSON.stringify(record)}\n`, { flag: "wx" })
+    chmodSync(temporary, 0o644)
+    renameSync(temporary, file)
   } catch (error) {
     log(
       `Could not record who serves the shared stack in ${dir}: ${error.message}`,
