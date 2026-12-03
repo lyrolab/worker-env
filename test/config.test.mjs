@@ -74,9 +74,9 @@ for (const [label, change, message] of [
     /resources\.db\.type must be one of postgres, mongo, redis, typesense/,
   ],
   [
-    "a resource without its container",
-    (c) => (c.resources = { db: { type: "postgres", url: "postgres://x" } }),
-    /resources\.db\.container is required/,
+    "a resource without its URL",
+    (c) => (c.resources = { db: { type: "postgres" } }),
+    /resources\.db\.url is required/,
   ],
   [
     "a resource with an invalid URL",
@@ -86,21 +86,22 @@ for (const [label, change, message] of [
   ],
   [
     "an unknown resource key",
-    (c) => (c.resources = { cache: { type: "redis", container: "r", db: 1 } }),
+    (c) =>
+      (c.resources = { cache: { type: "redis", url: "redis://r", db: 1 } }),
     /resources\.cache\.db is not a known key/,
   ],
   [
     "a resource named like a service",
-    (c) => (c.resources = { api: { type: "redis", container: "r" } }),
+    (c) => (c.resources = { api: { type: "redis", url: "redis://r" } }),
     /resources\.api has the name of a service/,
   ],
   [
     "a variable of another resource type",
     (c) => {
-      c.resources = { cache: { type: "redis", container: "r" } }
-      c.services.api.env.X = "${cache.url}"
+      c.resources = { cache: { type: "redis", url: "redis://r" } }
+      c.services.api.env.X = "${cache.database}"
     },
-    /unknown variable \$\{cache\.url\}/,
+    /unknown variable \$\{cache\.database\}/,
   ],
   [
     "an unknown service key",
@@ -141,20 +142,74 @@ for (const [label, change, message] of [
 test("resources fill defaults and expose their values", () => {
   const config = valid()
   config.resources = {
-    db: { type: "postgres", container: "pg", url: "postgres://localhost" },
+    db: { type: "postgres", url: "postgres://localhost" },
+    cache: { type: "redis", url: "redis://localhost:6379" },
     search: { type: "typesense", url: "http://localhost:8108", apiKey: "k" },
   }
   config.setup = [{ command: "migrate", env: { DATABASE_URL: "${db.url}" } }]
   config.services.api.env.DB = "${db.database}"
   config.services.api.env.PREFIX = "${search.prefix}"
-  assert.deepEqual(validateConfig(config).resources.db, {
+  config.services.api.env.REDIS_URL = "${cache.url}"
+  const { resources } = validateConfig(config)
+  assert.deepEqual(resources.db, {
     type: "postgres",
-    container: "pg",
     url: "postgres://localhost",
-    user: "postgres",
+  })
+  assert.deepEqual(resources.cache, {
+    type: "redis",
+    url: "redis://localhost:6379",
   })
 })
 
 test("interpolates values", () => {
   assert.equal(interpolate("${a}-${b.c}", { a: "1", "b.c": "2" }), "1-2")
+})
+
+test("a stack defaults its project to the name and its ref to origin/main", () => {
+  const config = validateConfig({
+    ...valid(),
+    stack: { compose: "docker-compose.yml" },
+  })
+  assert.deepEqual(config.stack, {
+    compose: "docker-compose.yml",
+    project: "my-app",
+    ref: "origin/main",
+  })
+  assert.equal(validateConfig(valid()).stack, undefined)
+})
+
+test("a stack needs a compose file inside the checkout and a valid project", () => {
+  const withStack = (stack) => () => validateConfig({ ...valid(), stack })
+  assert.throws(withStack({}), /stack.compose must be a non-empty string/)
+  assert.throws(
+    withStack({ compose: "/etc/compose.yml" }),
+    /stack.compose must be a path inside the checkout/,
+  )
+  assert.throws(
+    withStack({ compose: "../compose.yml" }),
+    /stack.compose must be a path inside the checkout/,
+  )
+  assert.throws(
+    withStack({ compose: "c.yml", project: "My App" }),
+    /stack.project must match/,
+  )
+  assert.throws(
+    withStack({ compose: "c.yml", services: ["db"] }),
+    /stack.services is not a known key/,
+  )
+})
+
+test("setup and services may use the browser host", () => {
+  const config = valid()
+  config.services.api.env.HOST = "${host}"
+  assert.doesNotThrow(() =>
+    validateConfig({
+      ...config,
+      setup: [{ command: "echo", args: ["${host}"] }],
+    }),
+  )
+  assert.throws(
+    () => validateConfig({ ...valid(), install: ["echo ${host}"] }),
+    /install uses unknown variable \$\{host\}/,
+  )
 })

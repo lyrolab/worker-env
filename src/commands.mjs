@@ -2,9 +2,10 @@ import { spawn } from "node:child_process"
 import { closeSync, openSync, readFileSync, realpathSync } from "node:fs"
 import { join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
-import { collectDeadEnvs } from "./collect.mjs"
+import { anyLiveEnv, collectDeadEnvs } from "./collect.mjs"
 import { findRoot, loadConfig, resolveStep } from "./config.mjs"
 import { isAlive, killGroups, runStep, sleep } from "./process.mjs"
+import { StackError, ensureStack } from "./stack.mjs"
 import {
   LOCK_HELD_EXIT_CODE,
   SUPERVISOR_SCRIPT,
@@ -146,6 +147,19 @@ export async function up() {
   const root = findRoot()
   const config = await loadConfig(root)
   const state = stateDir(root)
+
+  if (config.stack)
+    try {
+      await ensureStack({
+        root,
+        stack: config.stack,
+        othersRunning: () => anyLiveEnv(config),
+      })
+    } catch (error) {
+      if (!(error instanceof StackError)) throw error
+      console.error(error.message)
+      return 1
+    }
 
   await collectDeadEnvs(root, config)
 

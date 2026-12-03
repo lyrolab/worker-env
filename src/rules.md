@@ -2,10 +2,20 @@
 
 # Worker env
 
+You run your env end to end. Nobody else watches it, so when something in it breaks, you fix it.
+
 - Prove a change with tests and typecheck first. They are faster and need no running app.
 - Start an env only to see the UI, QA a flow end to end, or reproduce behavior that only shows at runtime.
 - Run `pnpm worker up`. It is idempotent: when this checkout already runs an env, it prints that env instead of starting another. It prints the URLs.
 - Open the printed `(browser)` origin in any browser. Every env has its own origin, so cookies and storage never mix.
 - Logs are in `.worker/`: `<service>.log`, `install.log`, `setup.log`, `supervisor.log`, and `runtime.json` for the ports and status.
-- Never touch the owner env or the shared containers (databases, caches, search). Use only the URLs `pnpm worker up` printed.
-- Never clean up: do not run `pnpm worker down`, kill processes or drop databases. Envs stop on their own when idle.
+- To restart your env, run `pnpm worker down`, then `pnpm worker up`. Envs also stop on their own when idle.
+
+## Shared containers
+
+Every env on the host shares one set of containers (databases, caches, search, auth, mail), defined by the compose file on the default branch. Your env lives inside them as its own database and key prefix.
+
+- `pnpm worker up` creates and starts any shared container that is missing or stopped. Whoever meets a broken one fixes it for everyone.
+- A shared container that runs but misbehaves: read `docker logs <container>`, then `docker restart <container>`.
+- Never stop or remove a shared container or its volumes, and never write to another env's database or keys: other envs are using them right now.
+- Your branch changes the compose file (a new image, a new service, other settings)? The shared containers follow it once it is merged. Until then, run what your branch needs as containers of your own, in a compose project named after your env id (in `.worker/runtime.json`) on ports of your own, and remove them and their volumes when you are done.

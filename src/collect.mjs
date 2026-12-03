@@ -99,3 +99,25 @@ export async function collectDeadEnvs(root, config, log = console.log) {
         )
   }
 }
+
+// Whether an env other than a dead one of this host may use the resources: a
+// live supervisor, an owner on another host, or a resource whose owner is not
+// recorded yet (a supervisor still starting).
+export async function anyLiveEnv(config) {
+  for (const [name, options] of Object.entries(config.resources)) {
+    const resource = provider(options)
+    try {
+      await resource.check(`resources.${name}`)
+    } catch {
+      continue
+    }
+    for (const { owner } of await resource.list(config.name))
+      if (
+        !owner ||
+        owner.host !== hostname() ||
+        isSupervisor(owner.pid, owner.root)
+      )
+        return true
+  }
+  return false
+}
