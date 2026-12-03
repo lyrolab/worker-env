@@ -2,7 +2,7 @@ import { spawn } from "node:child_process"
 import { closeSync, openSync, readFileSync, realpathSync } from "node:fs"
 import { join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
-import { anyLiveEnv, collectDeadEnvs } from "./collect.mjs"
+import { collectDeadEnvs } from "./collect.mjs"
 import { findRoot, loadConfig, resolveStep } from "./config.mjs"
 import { isAlive, killGroups, runStep, sleep } from "./process.mjs"
 import { StackError, ensureStack } from "./stack.mjs"
@@ -153,7 +153,6 @@ export async function up() {
       await ensureStack({
         root,
         stack: config.stack,
-        othersRunning: () => anyLiveEnv(config),
       })
     } catch (error) {
       if (!(error instanceof StackError)) throw error

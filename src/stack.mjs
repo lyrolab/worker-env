@@ -176,24 +176,44 @@ const containers = (stack, service, filters = []) =>
 // A service is up when every port it publishes accepts connections, whichever
 // Docker daemon or user runs it: on a host where each user has a rootless
 // daemon, the stack may run in another user's daemon. A service that publishes
-// no port is up when this daemon runs it.
+// no port (a one-shot that creates a bucket, a worker) follows its
+// dependencies: it starts with them. Without dependencies, it is up when this
+// daemon runs it.
 export async function servicesDown(dir, stack) {
-  const down = []
-  for (const [service, definition] of Object.entries(definitions(dir, stack))) {
+  const services = definitions(dir, stack)
+  const down = new Set()
+  const portless = []
+  for (const [service, definition] of Object.entries(services)) {
     const ports = (definition.ports ?? [])
       .filter(({ published }) => /^\d+$/.test(published ?? ""))
       .map(({ published, host_ip: hostIp }) => ({
         port: Number(published),
         host: ANY_ADDRESS.includes(hostIp ?? "") ? "127.0.0.1" : hostIp,
       }))
-    const up = ports.length
-      ? (
-          await Promise.all(ports.map(({ port, host }) => portOpen(port, host)))
-        ).every(Boolean)
-      : containers(stack, service, ["status=running"]) !== ""
-    if (!up) down.push(service)
+    if (!ports.length) {
+      portless.push(service)
+      continue
+    }
+    const open = await Promise.all(
+      ports.map(({ port, host }) => portOpen(port, host)),
+    )
+    if (!open.every(Boolean)) down.add(service)
   }
-  return down
+  for (let grew = true; grew;) {
+    grew = false
+    for (const service of portless) {
+      if (down.has(service)) continue
+      const needs = Object.keys(services[service].depends_on ?? {})
+      const starts = needs.length
+        ? needs.some((need) => down.has(need))
+        : containers(stack, service, ["status=running"]) === ""
+      if (starts) {
+        down.add(service)
+        grew = true
+      }
+    }
+  }
+  return Object.keys(services).filter((service) => down.has(service))
 }
 
 // Services this daemon runs from another definition than the one at the stack ref.
@@ -214,12 +234,12 @@ export function driftedServices(dir, stack) {
     .map(([service]) => service)
 }
 
-// Starts the services nobody serves. Running containers of this daemon built
-// from an older definition are recreated only while no other env uses them.
+// Starts the services nobody serves. A running container built from another
+// definition is only reported: recreating it would lose whatever it keeps
+// outside a volume (a Keycloak realm configured at runtime) for every env.
 export async function ensureStack({
   root,
   stack,
-  othersRunning,
   log = console.log,
   env = process.env,
 }) {
@@ -240,14 +260,9 @@ export async function ensureStack({
       }
     }
     const drifted = driftedServices(dir, stack)
-    if (!drifted.length) return
-    if (await othersRunning()) {
+    if (drifted.length)
       log(
-        `Shared ${drifted.join(", ")} differ from ${stack.ref}; they are recreated by the first \`worker up\` that runs while no other env does.`,
+        `Shared ${drifted.join(", ")} run from another definition than ${stack.ref}; worker-env never recreates shared containers.`,
       )
-      return
-    }
-    log(`Recreating shared ${drifted.join(", ")} from ${stack.ref}`)
-    composeUp(dir, stack, drifted)
   })
 }

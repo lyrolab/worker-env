@@ -10,6 +10,7 @@ import {
 } from "node:fs"
 import { once } from "node:events"
 import { createServer } from "node:net"
+import { freePort } from "../src/process.mjs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { after, describe, test } from "node:test"
@@ -187,39 +188,95 @@ describe(
       if (ids) docker("rm", "--force", ...ids.split("\n"))
     })
 
-    test("creates, restarts and updates the stack, but never under another env", async () => {
+    test("creates and restarts the stack, and reports drift without recreating", async () => {
       const { origin, clone } = repos()
       commit(origin, { "compose.yml": service("sleep 3600") })
       const cache = tempDir()
       const stack = { compose: "compose.yml", project, ref: "origin/main" }
-      const run = (othersRunning, logs = []) =>
+      const run = (logs = []) =>
         ensureStack({
           root: clone,
           stack,
-          othersRunning: async () => othersRunning,
           log: (line) => logs.push(line),
           env: { XDG_CACHE_HOME: cache },
         })
 
-      await run(false)
+      await run()
       const [id, state] = container().split(" ")
       assert.equal(state, "running")
 
       docker("stop", id)
-      await run(true)
+      await run()
       assert.equal(container(), `${id} running`)
 
       commit(origin, { "compose.yml": service("sleep 7200") })
       const dir = stackDir(project, { XDG_CACHE_HOME: cache })
       const logs = []
-      await run(true, logs)
-      assert.equal(container().split(" ")[0], id)
+      await run(logs)
+      assert.equal(container(), `${id} running`, "never recreated")
       assert.deepEqual(driftedServices(dir, stack), ["box"])
-      assert.match(logs.at(-1), /Shared box differ from origin\/main/)
+      assert.match(
+        logs.at(-1),
+        /Shared box run from another definition than origin\/main/,
+      )
+    })
 
-      await run(false)
-      assert.notEqual(container().split(" ")[0], id)
-      assert.deepEqual(driftedServices(dir, stack), [])
+    test("starts a one-shot service with the service it depends on, not alone", async () => {
+      const { origin, clone } = repos()
+      const port = await freePort()
+      commit(origin, {
+        "compose.yml": [
+          "services:",
+          "  web:",
+          "    image: busybox:1.36",
+          "    command: httpd -f -p 80",
+          "    stop_grace_period: 1s",
+          "    ports:",
+          `      - "127.0.0.1:${port}:80"`,
+          "  seed:",
+          "    image: busybox:1.36",
+          '    command: "true"',
+          "    depends_on: [web]",
+          "",
+        ].join("\n"),
+      })
+      const cache = tempDir()
+      const stack = { compose: "compose.yml", project, ref: "origin/main" }
+      const dir = stackDir(project, { XDG_CACHE_HOME: cache })
+      const run = () =>
+        ensureStack({
+          root: clone,
+          stack,
+          log: () => {},
+          env: { XDG_CACHE_HOME: cache },
+        })
+      await run()
+      assert.deepEqual(await servicesDown(dir, stack), [])
+      const seeds = () =>
+        docker(
+          "ps",
+          "--all",
+          "--filter",
+          `label=com.docker.compose.project=${project}`,
+          "--filter",
+          "label=com.docker.compose.service=seed",
+          "--format",
+          "{{.State}} {{.Status}}",
+        ).stdout
+      assert.match(seeds(), /^exited Exited \(0\)/)
+      await run()
+      assert.match(seeds(), /^exited Exited \(0\)/, "not rerun while web is up")
+      docker(
+        "rm",
+        "--force",
+        ...docker(
+          "ps",
+          "--all",
+          "--quiet",
+          "--filter",
+          `label=com.docker.compose.project=${project}`,
+        ).stdout.split("\n"),
+      )
     })
 
     test("leaves a service alone when something else serves its ports", async () => {
@@ -237,7 +294,6 @@ describe(
         await ensureStack({
           root: clone,
           stack,
-          othersRunning: async () => false,
           log: () => {},
           env: { XDG_CACHE_HOME: cache },
         })

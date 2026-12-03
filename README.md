@@ -166,9 +166,9 @@ stack: { compose: "docker-compose.yml", project: "my-app", ref: "origin/main" }
 The stack belongs to no checkout. `worker up` checks out `ref` as a detached git worktree in `<cache>/worker-env/stacks/<project>` (the cache directory of [`worker verify`](#heavy-command-slots)) and runs compose there, so bind mounts never point into a worker checkout and a branch's compose edits reach the stack only once merged. Under a lock per user (`<project>.lock` beside it), every `worker up`:
 
 1. Fetches `ref` and moves the stack checkout to it.
-2. Finds the services nobody serves: a service is up when every port it publishes accepts connections on the host, whichever Docker daemon or user runs it, and a service that publishes no port is up when the caller's daemon runs it.
+2. Finds the services nobody serves: a service is up when every port it publishes accepts connections on the host, whichever Docker daemon or user runs it. A service that publishes no port (a one-shot that creates a bucket, a worker) starts with the services it depends on; one without dependencies is up when the caller's daemon runs it.
 3. Starts those with `docker compose -p <project> up --detach --no-recreate --wait <services>` in the caller's daemon. When that fails because another user started them meanwhile, it checks again and carries on.
-4. Compares each running container of the caller's daemon with the definition at `ref`. Containers that differ are recreated with `up --wait <services>`, volumes kept, only when no other env runs: no live supervisor on this host, no owner on another host and no env still starting on any resource. Otherwise `worker up` says which services differ and leaves them.
+4. Compares each running container of the caller's daemon with the definition at `ref` and names those that differ. It never recreates them: a recreated container loses what it keeps outside a volume, such as a Keycloak realm configured at runtime, for every env at once.
 
 worker-env never stops or removes stack containers or volumes.
 
