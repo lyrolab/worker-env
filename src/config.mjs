@@ -1,5 +1,5 @@
 import { existsSync, realpathSync } from "node:fs"
-import { dirname, join, resolve } from "node:path"
+import { dirname, isAbsolute, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { RESOURCE_TYPES } from "./resources.mjs"
 
@@ -11,13 +11,14 @@ const NAME_PATTERN = /^[a-z][a-z0-9-]*$/
 const NAME_MAX_LENGTH = 43
 const SERVICE_PATTERN = /^[a-z][a-z0-9-]*$/
 const VARIABLE_PATTERN = /\$\{([^}]*)\}/g
-const GLOBAL_VARIABLES = ["id", "name", "root"]
+const GLOBAL_VARIABLES = ["id", "name", "root", "host"]
 const SERVICE_VARIABLES = ["port", "url", "origin"]
 const TOP_LEVEL_KEYS = [
   "name",
   "install",
   "setup",
   "resources",
+  "stack",
   "services",
   "startTimeoutMs",
   "idleTimeoutMs",
@@ -126,11 +127,36 @@ function checkResources(resources, services) {
         checkString(value, `${path}.${key}`)
         if (key === "url" && !URL.canParse(value))
           fail(`${path}.url`, "must be a URL")
+        if (
+          key === "url" &&
+          resource.type === "redis" &&
+          new URL(value).protocol !== "redis:"
+        )
+          fail(`${path}.url`, "must be a redis:// URL")
         checked[key] = value
       }
       return [name, checked]
     }),
   )
+}
+
+const STACK_KEYS = ["compose", "project", "ref"]
+const PROJECT_PATTERN = /^[a-z0-9][a-z0-9_-]*$/
+
+function checkStack(stack, name) {
+  if (stack === undefined) return undefined
+  if (!isObject(stack)) fail("stack", "must be an object")
+  checkKeys(stack, STACK_KEYS, "stack")
+  checkString(stack.compose, "stack.compose")
+  if (isAbsolute(stack.compose) || stack.compose.split(/[\\/]/).includes(".."))
+    fail("stack.compose", "must be a path inside the checkout")
+  const project = stack.project ?? name
+  checkString(project, "stack.project")
+  if (!PROJECT_PATTERN.test(project))
+    fail("stack.project", `must match ${PROJECT_PATTERN}`)
+  const ref = stack.ref ?? "origin/main"
+  checkString(ref, "stack.ref")
+  return { compose: stack.compose, project, ref }
 }
 
 export function validateConfig(config) {
@@ -173,6 +199,7 @@ export function validateConfig(config) {
   }
 
   const resources = checkResources(config.resources, services)
+  const stack = checkStack(config.stack, config.name)
 
   const shared = new Set([
     ...GLOBAL_VARIABLES,
@@ -201,6 +228,7 @@ export function validateConfig(config) {
     install,
     setup,
     resources,
+    stack,
     services,
     startTimeoutMs,
     idleTimeoutMs,

@@ -118,7 +118,8 @@ async function start() {
   const id = newEnvId(config.name)
   save({ id, name: config.name, idleTimeoutMs: idleTimeoutMs(config) })
 
-  const values = { id, name: config.name, root }
+  const host = `${id.replaceAll("_", "-")}.${config.name}.localhost`
+  const values = { id, name: config.name, root, host }
   const owner = { host: hostname(), pid: process.pid, root, groups: [] }
   const resources = Object.entries(config.resources).map(([name, options]) => ({
     name,
@@ -145,9 +146,7 @@ async function start() {
     fronts.push(front)
     const { port } = front
     const url = `http://127.0.0.1:${port}`
-    const origin = service.browser
-      ? `http://${id}.${config.name}.localhost:${port}`
-      : url
+    const origin = service.browser ? `http://${host}:${port}` : url
     services[name] = {
       port,
       privatePort,

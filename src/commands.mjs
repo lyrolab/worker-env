@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url"
 import { collectDeadEnvs } from "./collect.mjs"
 import { findRoot, loadConfig, resolveStep } from "./config.mjs"
 import { isAlive, killGroups, runStep, sleep } from "./process.mjs"
+import { StackError, ensureStack } from "./stack.mjs"
 import {
   LOCK_HELD_EXIT_CODE,
   SUPERVISOR_SCRIPT,
@@ -147,13 +148,22 @@ export async function up() {
   const config = await loadConfig(root)
   const state = stateDir(root)
 
-  await collectDeadEnvs(root, config)
-
   const running = await existingEnv(root)
   if (running) {
     console.log(`Already running.\n${describe(running, root)}`)
     return 0
   }
+
+  if (config.stack)
+    try {
+      await ensureStack({ root, stack: config.stack })
+    } catch (error) {
+      if (!(error instanceof StackError)) throw error
+      console.error(error.message)
+      return 1
+    }
+
+  await collectDeadEnvs(root, config)
 
   if (!(await install(root, config, state))) return 1
 

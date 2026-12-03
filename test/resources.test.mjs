@@ -1,16 +1,18 @@
 import assert from "node:assert/strict"
 import { hostname } from "node:os"
 import { describe, test } from "node:test"
+import pg from "pg"
 import { capture } from "../src/process.mjs"
+import { redisCommand } from "../src/redis.mjs"
 import { ResourceError, provider } from "../src/resources.mjs"
 import { newEnvId } from "../src/state.mjs"
 
-// Integration tests run against throwaway containers named by these variables
-// and are skipped when they are unset; see the README.
+// Integration tests run against throwaway servers named by these variables and
+// are skipped when they are unset; see the README.
 const {
-  WORKER_ENV_TEST_POSTGRES: POSTGRES,
+  WORKER_ENV_TEST_POSTGRES_URL: POSTGRES_URL,
   WORKER_ENV_TEST_MONGO: MONGO,
-  WORKER_ENV_TEST_REDIS: REDIS,
+  WORKER_ENV_TEST_REDIS_URL: REDIS_URL,
   WORKER_ENV_TEST_TYPESENSE_URL: TYPESENSE_URL,
   WORKER_ENV_TEST_TYPESENSE_API_KEY: TYPESENSE_API_KEY,
 } = process.env
@@ -29,11 +31,22 @@ function exec(container, args) {
   return result.stdout
 }
 
-const psql = (sql, database = "postgres") =>
-  exec(POSTGRES, ["psql", "-U", "postgres", "-d", database, "-tAc", sql])
+async function psql(sql, database = "postgres") {
+  const url = new URL(POSTGRES_URL)
+  url.pathname = `/${database}`
+  const client = new pg.Client({ connectionString: url.href })
+  await client.connect()
+  try {
+    const { rows } = await client.query({ text: sql, rowMode: "array" })
+    return String(rows[0]?.[0] ?? "")
+  } finally {
+    await client.end()
+  }
+}
 const mongosh = (database, script) =>
   exec(MONGO, ["mongosh", "--quiet", database, "--eval", script])
-const redisCli = (...args) => exec(REDIS, ["redis-cli", ...args])
+const redisCli = async (...args) =>
+  String(await redisCommand(REDIS_URL, ...args))
 
 async function typesenseApi(method, path, body) {
   const response = await fetch(`${TYPESENSE_URL}${path}`, {
@@ -46,24 +59,25 @@ async function typesenseApi(method, path, body) {
 
 const cases = {
   postgres: {
-    skip: !POSTGRES && "set WORKER_ENV_TEST_POSTGRES to a Postgres container",
-    options: () => ({
-      container: POSTGRES,
-      user: "postgres",
-      url: "postgres://postgres:postgres@localhost:5432/?sslmode=disable",
-    }),
-    values: (id) => ({
-      database: id,
-      url: `postgres://postgres:postgres@localhost:5432/${id}?sslmode=disable`,
-    }),
+    skip:
+      !POSTGRES_URL && "set WORKER_ENV_TEST_POSTGRES_URL to a Postgres server",
+    options: () => ({ url: POSTGRES_URL }),
+    values: (id) => {
+      const url = new URL(POSTGRES_URL)
+      url.pathname = `/${id}`
+      return { database: id, url: url.href }
+    },
     write: async (id) => psql("CREATE TABLE items (id int)", id),
     has: async (id) =>
-      psql(`SELECT count(*) FROM pg_database WHERE datname = '${id}'`) === "1",
+      (await psql(
+        `SELECT count(*) FROM pg_database WHERE datname = '${id}'`,
+      )) === "1",
     outsider: {
       create: async () => psql(`CREATE DATABASE "${NAME}"`),
       exists: async () =>
-        psql(`SELECT count(*) FROM pg_database WHERE datname = '${NAME}'`) ===
-        "1",
+        (await psql(
+          `SELECT count(*) FROM pg_database WHERE datname = '${NAME}'`,
+        )) === "1",
       remove: async () => psql(`DROP DATABASE "${NAME}"`),
     },
   },
@@ -82,17 +96,17 @@ const cases = {
     },
   },
   redis: {
-    skip: !REDIS && "set WORKER_ENV_TEST_REDIS to a Redis container",
-    options: () => ({ container: REDIS }),
-    values: (id) => ({ prefix: id }),
+    skip: !REDIS_URL && "set WORKER_ENV_TEST_REDIS_URL to a Redis server",
+    options: () => ({ url: REDIS_URL }),
+    values: (id) => ({ prefix: id, url: REDIS_URL }),
     write: async (id) => {
-      redisCli("SET", `${id}:cache:a`, "1")
-      redisCli("SET", `${id}bull:queue`, "1")
+      await redisCli("SET", `${id}:cache:a`, "1")
+      await redisCli("SET", `${id}bull:queue`, "1")
     },
-    has: async (id) => redisCli("EXISTS", `${id}:cache:a`) === "1",
+    has: async (id) => (await redisCli("EXISTS", `${id}:cache:a`)) === "1",
     outsider: {
       create: async () => redisCli("SET", `${NAME}:cache:a`, "1"),
-      exists: async () => redisCli("EXISTS", `${NAME}:cache:a`) === "1",
+      exists: async () => (await redisCli("EXISTS", `${NAME}:cache:a`)) === "1",
       remove: async () => redisCli("DEL", `${NAME}:cache:a`),
     },
   },
@@ -134,7 +148,6 @@ for (const [type, spec] of Object.entries(cases)) {
       const resource = provider({
         type,
         container: "unused",
-        user: "postgres",
         url: "http://127.0.0.1:9",
         apiKey: "key",
       })
@@ -199,16 +212,21 @@ for (const [type, spec] of Object.entries(cases)) {
   })
 }
 
-test("a missing container is named", () => {
-  assert.throws(
-    () =>
-      provider({
-        type: "postgres",
-        container: "worker-env-test-missing",
-        url: "postgres://localhost:5432",
-        user: "postgres",
-      }).check("resources.db"),
-    /resources\.db: container worker-env-test-missing is not running/,
+test("an unreachable Postgres is named", async () => {
+  await assert.rejects(
+    provider({ type: "postgres", url: "postgres://u:p@127.0.0.1:9" }).check(
+      "resources.db",
+    ),
+    /resources\.db: Postgres at 127\.0\.0\.1:9: /,
+  )
+})
+
+test("an unreachable Redis is named", async () => {
+  await assert.rejects(
+    provider({ type: "redis", url: "redis://127.0.0.1:9" }).check(
+      "resources.cache",
+    ),
+    /resources\.cache: Redis at 127\.0\.0\.1:9 is unreachable: ECONNREFUSED/,
   )
 })
 

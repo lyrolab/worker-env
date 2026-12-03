@@ -11,16 +11,21 @@ import { hostname, tmpdir } from "node:os"
 import { join } from "node:path"
 import { after, describe, test } from "node:test"
 import { fileURLToPath } from "node:url"
-import { capture, isAlive, sleep } from "../src/process.mjs"
+import { isAlive, sleep } from "../src/process.mjs"
+import pg from "pg"
+import { redisCommand, scanKeys } from "../src/redis.mjs"
 import { provider } from "../src/resources.mjs"
 
 const bin = fileURLToPath(new URL("../bin/worker.mjs", import.meta.url))
 const fixture = fileURLToPath(new URL("../fixture", import.meta.url))
-const ORIGIN = /http:\/\/(my-app_worker_[0-9a-f]{12})\.my-app\.localhost:\d+/
+const ORIGIN = /http:\/\/my-app-worker-([0-9a-f]{12})\.my-app\.localhost:\d+/
+const envId = (hex) => `my-app_worker_${hex}`
 
 const checkouts = []
-const { WORKER_ENV_TEST_POSTGRES: POSTGRES, WORKER_ENV_TEST_REDIS: REDIS } =
-  process.env
+const {
+  WORKER_ENV_TEST_POSTGRES_URL: POSTGRES,
+  WORKER_ENV_TEST_REDIS_URL: REDIS,
+} = process.env
 const IDLE = { WORKER_ENV_IDLE_TIMEOUT_MS: "1500" }
 
 function checkout() {
@@ -67,27 +72,33 @@ async function getJson(url) {
   return response.json()
 }
 
-function exec(container, args) {
-  const result = capture("docker", ["exec", container, ...args])
-  assert.ok(result.ok, result.stderr)
-  return result.stdout
+async function psql(sql) {
+  const url = new URL(POSTGRES)
+  url.pathname = "/postgres"
+  const client = new pg.Client({ connectionString: url.href })
+  await client.connect()
+  try {
+    const { rows } = await client.query({ text: sql, rowMode: "array" })
+    return String(rows[0]?.[0] ?? "")
+  } finally {
+    await client.end()
+  }
 }
 
-const postgres = () =>
-  provider({
-    type: "postgres",
-    container: POSTGRES,
-    user: "postgres",
-    url: "postgres://localhost",
-  })
+const redis = async (...args) => String(await redisCommand(REDIS, ...args))
+
+const postgres = () => provider({ type: "postgres", url: POSTGRES })
+
+const databaseUrl = (id) => {
+  const url = new URL(POSTGRES)
+  url.pathname = `/${id}`
+  return url.href
+}
 
 const hasDatabase = async (id) =>
   (await postgres().list("my-app")).some((record) => record.id === id)
 
-const redisKeys = (pattern) =>
-  exec(REDIS, ["redis-cli", "--scan", "--pattern", pattern])
-    .split("\n")
-    .filter(Boolean)
+const redisKeys = (pattern) => scanKeys(REDIS, pattern)
 
 const openWebSocket = (origin) =>
   new Promise((done, reject) => {
@@ -107,7 +118,8 @@ describe("worker up", () => {
 
     const first = await worker(dir, ["up"])
     assert.equal(first.code, 0, first.stderr)
-    const [origin, id] = ORIGIN.exec(first.stdout)
+    const [origin, hex] = ORIGIN.exec(first.stdout)
+    const id = envId(hex)
     const env = runtime(dir)
     assert.equal(env.id, id)
     assert.equal(env.status, "running")
@@ -158,7 +170,7 @@ describe("worker up", () => {
       worker(dir, ["up"]),
     ])
     for (const result of results) assert.equal(result.code, 0, result.stderr)
-    const ids = results.map((result) => ORIGIN.exec(result.stdout)[1])
+    const ids = results.map((result) => envId(ORIGIN.exec(result.stdout)[1]))
     assert.equal(ids[0], ids[1])
     await worker(dir, ["down"])
   })
@@ -218,36 +230,31 @@ describe("worker up", () => {
 })
 
 describe("worker up with resources", () => {
-  test("a missing container fails up and names it", async () => {
+  test("an unreachable resource fails up and names it", async () => {
     const dir = checkout()
     const result = await worker(dir, ["up"], {
-      FIXTURE_POSTGRES: "worker-env-test-missing",
+      FIXTURE_POSTGRES_URL: "postgres://u:p@127.0.0.1:9",
     })
     assert.equal(result.code, 1)
-    assert.match(
-      result.stderr,
-      /resources\.db: container worker-env-test-missing is not running/,
-    )
+    assert.match(result.stderr, /resources\.db: Postgres at 127\.0\.0\.1:9: /)
     assert.equal(runtime(dir).status, "failed")
   })
 
   test(
     "creates the database before setup, records its owner and drops it on down",
     {
-      skip: !POSTGRES && "set WORKER_ENV_TEST_POSTGRES to a Postgres container",
+      skip:
+        !POSTGRES && "set WORKER_ENV_TEST_POSTGRES_URL to a Postgres server",
     },
     async () => {
       const dir = checkout()
-      const db = provider({
-        type: "postgres",
-        container: POSTGRES,
-        user: "postgres",
-        url: "postgres://localhost",
+      const db = postgres()
+      const result = await worker(dir, ["up"], {
+        FIXTURE_POSTGRES_URL: POSTGRES,
       })
-      const result = await worker(dir, ["up"], { FIXTURE_POSTGRES: POSTGRES })
       assert.equal(result.code, 0, result.stderr)
       const env = runtime(dir)
-      const url = `postgres://postgres:postgres@localhost:5432/${env.id}`
+      const url = databaseUrl(env.id)
       assert.deepEqual(env.resources, {
         db: { type: "postgres", database: env.id, url },
       })
@@ -273,22 +280,18 @@ describe("worker up with resources", () => {
   test(
     "a failing service drops the database",
     {
-      skip: !POSTGRES && "set WORKER_ENV_TEST_POSTGRES to a Postgres container",
+      skip:
+        !POSTGRES && "set WORKER_ENV_TEST_POSTGRES_URL to a Postgres server",
     },
     async () => {
       const dir = checkout()
       const result = await worker(dir, ["up"], {
-        FIXTURE_POSTGRES: POSTGRES,
+        FIXTURE_POSTGRES_URL: POSTGRES,
         FIXTURE_FAIL: "start",
       })
       assert.equal(result.code, 1)
       const { id } = runtime(dir)
-      const db = provider({
-        type: "postgres",
-        container: POSTGRES,
-        user: "postgres",
-        url: "postgres://localhost",
-      })
+      const db = postgres()
       assert.ok(!(await db.list("my-app")).some((record) => record.id === id))
     },
   )
@@ -342,13 +345,14 @@ describe("idle stop", () => {
   test(
     "drops the database of an idle env",
     {
-      skip: !POSTGRES && "set WORKER_ENV_TEST_POSTGRES to a Postgres container",
+      skip:
+        !POSTGRES && "set WORKER_ENV_TEST_POSTGRES_URL to a Postgres server",
     },
     async () => {
       const dir = checkout()
       const result = await worker(dir, ["up"], {
         ...IDLE,
-        FIXTURE_POSTGRES: POSTGRES,
+        FIXTURE_POSTGRES_URL: POSTGRES,
       })
       assert.equal(result.code, 0, result.stderr)
       const env = runtime(dir)
@@ -382,24 +386,21 @@ describe("collection on up", () => {
     {
       skip:
         !(POSTGRES && REDIS) &&
-        "set WORKER_ENV_TEST_POSTGRES and WORKER_ENV_TEST_REDIS",
+        "set WORKER_ENV_TEST_POSTGRES_URL and WORKER_ENV_TEST_REDIS_URL",
     },
     async () => {
-      const resources = { FIXTURE_POSTGRES: POSTGRES, FIXTURE_REDIS: REDIS }
+      const resources = {
+        FIXTURE_POSTGRES_URL: POSTGRES,
+        FIXTURE_REDIS_URL: REDIS,
+      }
       const [live, killed, next] = [checkout(), checkout(), checkout()]
-      exec(REDIS, ["redis-cli", "SET", "my-app:owner", "kept"])
-      exec(POSTGRES, [
-        "psql",
-        "-U",
-        "postgres",
-        "-c",
-        'CREATE DATABASE "my-app"',
-      ])
+      await redis("SET", "my-app:owner", "kept")
+      await psql('CREATE DATABASE "my-app"')
       try {
         for (const dir of [live, killed])
           assert.equal((await worker(dir, ["up"], resources)).code, 0)
         const [a, b] = [runtime(live), runtime(killed)]
-        exec(REDIS, ["redis-cli", "SET", `${b.id}:jobs`, "1"])
+        await redis("SET", `${b.id}:jobs`, "1")
         const orphans = servicePids(killed)
         process.kill(b.pid, "SIGKILL")
         await waitFor(() => !isAlive(b.pid))
@@ -412,38 +413,28 @@ describe("collection on up", () => {
           "orphans stopped",
         )
         assert.ok(!(await hasDatabase(b.id)), "database dropped")
-        assert.deepEqual(redisKeys(`${b.id}*`), [], "Redis keys deleted")
+        assert.deepEqual(await redisKeys(`${b.id}*`), [], "Redis keys deleted")
 
         assert.equal((await worker(live, ["status"])).code, 0, "live env kept")
         assert.ok(await hasDatabase(a.id))
-        assert.notDeepEqual(redisKeys(`${a.id}*`), [])
+        assert.notDeepEqual(await redisKeys(`${a.id}*`), [])
         assert.ok(servicePids(live).every(isAlive))
         assert.equal(
-          exec(REDIS, ["redis-cli", "GET", "my-app:owner"]),
+          await redis("GET", "my-app:owner"),
           "kept",
-          "owner keys untouched",
+          "keys of no env untouched",
         )
         assert.equal(
-          exec(POSTGRES, [
-            "psql",
-            "-U",
-            "postgres",
-            "-tAc",
+          await psql(
             "SELECT count(*) FROM pg_database WHERE datname = 'my-app'",
-          ]),
+          ),
           "1",
-          "owner database untouched",
+          "a database of no env untouched",
         )
       } finally {
         await Promise.all([live, next].map((dir) => worker(dir, ["down"])))
-        exec(REDIS, ["redis-cli", "DEL", "my-app:owner"])
-        exec(POSTGRES, [
-          "psql",
-          "-U",
-          "postgres",
-          "-c",
-          'DROP DATABASE "my-app"',
-        ])
+        await redis("DEL", "my-app:owner")
+        await psql('DROP DATABASE "my-app"')
       }
     },
   )

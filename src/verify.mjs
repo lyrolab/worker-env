@@ -13,16 +13,21 @@ const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"]
 // Darwin and the BSDs take a flock(2) lock atomically in open(2); Node does not export the flag.
 const O_EXLOCK = 0x20
 
-class VerifyError extends Error {}
+export class VerifyError extends Error {}
 
-export function defaultLockDir(env = process.env, platform = process.platform) {
+export function cacheDir(env = process.env, platform = process.platform) {
   const cache = isAbsolute(env.XDG_CACHE_HOME ?? "")
     ? env.XDG_CACHE_HOME
     : platform === "darwin"
       ? join(homedir(), "Library", "Caches")
       : join(homedir(), ".cache")
-  return join(cache, "worker-env", "verify")
+  return join(cache, "worker-env")
 }
+
+export const defaultLockDir = (
+  env = process.env,
+  platform = process.platform,
+) => join(cacheDir(env, platform), "verify")
 
 // The slot file names match the flock(1) launcher this command replaces, so
 // both exclude each other while hosts migrate.
@@ -141,7 +146,7 @@ const lockers = {
   openbsd: lockInProcess,
 }
 
-async function acquire(paths, waitSeconds) {
+export async function acquire(paths, waitSeconds) {
   const lock = lockers[process.platform]
   if (!lock) throw new VerifyError(`${process.platform} is not supported`)
   const deadline = Date.now() + waitSeconds * 1000

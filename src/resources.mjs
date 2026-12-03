@@ -1,7 +1,9 @@
-// Per-env resources on shared containers the package never starts. Every
-// create, record and drop refuses names outside the env id pattern, so the owner
-// env's resources stay out of reach.
+// Per-env resources on the shared containers. Every create, record and drop
+// refuses names outside the env id pattern, so resources nobody created through
+// worker-env stay out of reach.
+import pg from "pg"
 import { capture } from "./process.mjs"
+import { scan, withRedis } from "./redis.mjs"
 
 const ENV_ID_PATTERN = /^[a-z][a-z0-9-]*_worker_[0-9a-f]{12}$/
 const OWNER = "_worker_owner"
@@ -32,9 +34,7 @@ function assertContainer(container, label) {
     container,
   ])
   if (running.stdout !== "true")
-    throw new ResourceError(
-      `${label}: container ${container} is not running. worker-env never starts shared containers; start it from the checkout that owns it.`,
-    )
+    throw new ResourceError(`${label}: container ${container} is not running.`)
 }
 
 function dockerExec(container, args) {
@@ -54,46 +54,65 @@ function databaseUrl(base, database) {
 
 const quoteLiteral = (text) => `'${text.replaceAll("'", "''")}'`
 
-function postgres({ container, user, url }) {
-  const psql = (sql, database = "postgres") =>
-    dockerExec(container, [
-      "psql",
-      "-U",
-      user,
-      "-d",
-      database,
-      "-v",
-      "ON_ERROR_STOP=1",
-      "-tAc",
-      sql,
-    ])
+const where = (url) => {
+  const { hostname, port } = new URL(url)
+  return `${hostname}:${port}`
+}
+
+async function query(url, sql) {
+  const client = new pg.Client({
+    connectionString: url,
+    connectionTimeoutMillis: 10_000,
+    query_timeout: 120_000,
+  })
+  client.on("error", () => {})
+  try {
+    await client.connect()
+    return (await client.query(sql)).rows
+  } catch (error) {
+    throw new ResourceError(
+      `Postgres at ${where(url)}: ${error.message || error.code}`,
+    )
+  } finally {
+    await client.end().catch(() => {})
+  }
+}
+
+function postgres({ url }) {
+  const admin =
+    new URL(url).pathname.length > 1 ? url : databaseUrl(url, "postgres")
+  const sql = (text) => query(admin, text)
   const provider = {
-    check: (label) => assertContainer(container, label),
+    async check(label) {
+      try {
+        await sql("SELECT 1")
+      } catch (error) {
+        throw new ResourceError(`${label}: ${error.message}`)
+      }
+    },
     values: (id) => ({ database: id, url: databaseUrl(url, id) }),
     async create(id, owner) {
       assertEnvId(id)
-      psql(`CREATE DATABASE "${id}"`)
+      await sql(`CREATE DATABASE "${id}"`)
       await provider.recordOwner(id, owner)
     },
     async recordOwner(id, owner) {
       assertEnvId(id)
-      psql(
+      await sql(
         `COMMENT ON DATABASE "${id}" IS ${quoteLiteral(JSON.stringify(owner))}`,
       )
     },
     async drop(id) {
       assertEnvId(id)
-      psql(`DROP DATABASE IF EXISTS "${id}" WITH (FORCE)`)
+      await sql(`DROP DATABASE IF EXISTS "${id}" WITH (FORCE)`)
     },
     async list(name) {
-      const rows = psql(
-        `SELECT datname || chr(9) || coalesce(shobj_description(oid, 'pg_database'), '') FROM pg_database WHERE datname LIKE '${name}\\_worker\\_%'`,
+      const rows = await sql(
+        `SELECT datname AS id, shobj_description(oid, 'pg_database') AS comment FROM pg_database WHERE datname LIKE '${name}\\_worker\\_%'`,
       )
       return rows
-        .split("\n")
-        .map((row) => row.split("\t"))
-        .filter(([id]) => ENV_ID_PATTERN.test(id) && idsOf(name).test(id))
-        .map(([id, comment]) => ({ id, owner: parseOwner(comment) }))
+        .filter(({ id }) => ENV_ID_PATTERN.test(id) && idsOf(name).test(id))
+        .map(({ id, comment }) => ({ id, owner: parseOwner(comment) }))
     },
   }
   return provider
@@ -133,43 +152,58 @@ function mongo({ container, url }) {
   return provider
 }
 
-function redis({ container }) {
-  const cli = (args) => dockerExec(container, ["redis-cli", ...args])
+function redis({ url }) {
   const ownerKey = (id) => `${id}:${OWNER}`
+  const connected = async (label, use) => {
+    try {
+      return await withRedis(url, use)
+    } catch (error) {
+      throw new ResourceError(
+        label ? `${label}: ${error.message}` : error.message,
+      )
+    }
+  }
   const provider = {
-    check: (label) => assertContainer(container, label),
-    values: (id) => ({ prefix: id }),
+    check: (label) => connected(label, (send) => send(["PING"])),
+    values: (id) => ({ prefix: id, url }),
     create: (id, owner) => provider.recordOwner(id, owner),
     async recordOwner(id, owner) {
       assertEnvId(id)
-      cli(["SET", ownerKey(id), JSON.stringify(owner)])
+      await connected(undefined, (send) =>
+        send(["SET", ownerKey(id), JSON.stringify(owner)]),
+      )
     },
     // Ids are unique and every key of the env starts with its id, so the id
-    // alone is a safe pattern.
+    // alone is a safe pattern. The owner key goes last: if teardown fails
+    // halfway, collection still finds the env and finishes it.
     async drop(id) {
       assertEnvId(id)
-      cli([
-        "EVAL",
-        "local n = 0 for _, k in ipairs(redis.call('KEYS', ARGV[1])) do redis.call('DEL', k) n = n + 1 end return n",
-        "0",
-        `${id}*`,
-      ])
+      const owner = Buffer.from(ownerKey(id))
+      await connected(undefined, async (send) => {
+        const keys = (await scan(send, `${id}*`, true)).filter(
+          (key) => !key.equals(owner),
+        )
+        for (let index = 0; index < keys.length; index += 500)
+          await send(["UNLINK", ...keys.slice(index, index + 500)])
+        await send(["UNLINK", owner])
+      })
     },
-    async list(name) {
-      const keys = cli(["--scan", "--pattern", `${name}_worker_*`])
-      const ids = [
-        ...new Set(
-          keys
-            .split("\n")
-            .map((key) => idsOf(name).exec(key)?.[0])
-            .filter(Boolean),
-        ),
-      ]
-      return ids.map((id) => ({
-        id,
-        owner: parseOwner(cli(["GET", ownerKey(id)])),
-      }))
-    },
+    list: (name) =>
+      connected(undefined, async (send) => {
+        const keys = await scan(send, `${name}_worker_*`)
+        const ids = [
+          ...new Set(
+            keys.map((key) => idsOf(name).exec(key)?.[0]).filter(Boolean),
+          ),
+        ]
+        const records = []
+        for (const id of ids)
+          records.push({
+            id,
+            owner: parseOwner(await send(["GET", ownerKey(id)])),
+          })
+        return records
+      }),
   }
   return provider
 }
@@ -266,7 +300,7 @@ function typesense({ url, apiKey }) {
 // `values` are the names a resource exposes as `${<resource>.<value>}`.
 export const RESOURCE_TYPES = {
   postgres: {
-    keys: { container: undefined, url: undefined, user: "postgres" },
+    keys: { url: undefined },
     values: ["database", "url"],
     create: postgres,
   },
@@ -276,8 +310,8 @@ export const RESOURCE_TYPES = {
     create: mongo,
   },
   redis: {
-    keys: { container: undefined },
-    values: ["prefix"],
+    keys: { url: undefined },
+    values: ["prefix", "url"],
     create: redis,
   },
   typesense: {
