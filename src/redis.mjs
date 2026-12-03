@@ -1,17 +1,28 @@
-// The few RESP2 commands worker-env sends, over one connection per call, so
-// the package needs no Redis client dependency.
+// The few RESP2 commands worker-env sends, so the package needs no Redis
+// client dependency.
 import { connect } from "node:net"
 
 export class RedisError extends Error {}
 
-function encode(args) {
-  return `*${args.length}\r\n${args
-    .map((arg) => `$${Buffer.byteLength(String(arg))}\r\n${arg}\r\n`)
-    .join("")}`
+const encode = (args) =>
+  Buffer.concat([
+    Buffer.from(`*${args.length}\r\n`),
+    ...args.flatMap((arg) => {
+      const bytes = Buffer.isBuffer(arg) ? arg : Buffer.from(String(arg))
+      return [Buffer.from(`$${bytes.length}\r\n`), bytes, Buffer.from("\r\n")]
+    }),
+  ])
+
+const size = (line) => {
+  const value = Number(line)
+  if (!Number.isInteger(value) || value < -1)
+    throw new RedisError(`Unexpected Redis length ${JSON.stringify(line)}`)
+  return value
 }
 
-// Parses one reply at `offset`; returns undefined until the buffer holds all of it.
-export function parseReply(buffer, offset = 0) {
+// Parses one reply at `offset`; returns undefined until the buffer holds all of
+// it. `raw` keeps bulk strings as Buffers, for keys that are not UTF-8.
+export function parseReply(buffer, offset = 0, raw = false) {
   const end = buffer.indexOf("\r\n", offset)
   if (end === -1) return undefined
   const type = String.fromCharCode(buffer[offset])
@@ -25,21 +36,22 @@ export function parseReply(buffer, offset = 0) {
     case ":":
       return { value: Number(line), next }
     case "$": {
-      const length = Number(line)
+      const length = size(line)
       if (length === -1) return { value: null, next }
       if (buffer.length < next + length + 2) return undefined
+      const bytes = buffer.subarray(next, next + length)
       return {
-        value: buffer.toString("utf8", next, next + length),
+        value: raw ? Buffer.from(bytes) : bytes.toString("utf8"),
         next: next + length + 2,
       }
     }
     case "*": {
-      const count = Number(line)
+      const count = size(line)
       if (count === -1) return { value: null, next }
       const items = []
       let at = next
       for (let index = 0; index < count; index++) {
-        const item = parseReply(buffer, at)
+        const item = parseReply(buffer, at, raw)
         if (!item) return undefined
         items.push(item.value)
         at = item.next
@@ -51,8 +63,12 @@ export function parseReply(buffer, offset = 0) {
   }
 }
 
-function connection(url) {
-  const { hostname, port, username, password, pathname } = new URL(url)
+function address(url) {
+  const { protocol, hostname, port, username, password, pathname } = new URL(
+    url,
+  )
+  if (protocol !== "redis:")
+    throw new RedisError(`Only redis:// URLs are supported, not ${protocol}//`)
   const setup = []
   if (password)
     setup.push(
@@ -69,68 +85,99 @@ function connection(url) {
   }
 }
 
-// Sends `commands` in order and resolves with their replies. A Redis error
-// reply rejects, naming the command.
-export function redisCommands(url, commands, timeoutMs = 10_000) {
-  const { host, port, setup } = connection(url)
-  const all = [...setup, ...commands]
-  return new Promise((done, fail) => {
-    const socket = connect({ host, port })
-    let buffer = Buffer.alloc(0)
-    const replies = []
-    const finish = (error) => {
-      socket.destroy()
-      if (error) fail(error)
-      else done(replies.slice(setup.length))
-    }
-    socket.setTimeout(timeoutMs, () =>
-      finish(new RedisError(`Redis at ${host}:${port} timed out`)),
-    )
-    socket.once("error", (error) =>
-      finish(
-        new RedisError(
-          `Redis at ${host}:${port} is unreachable: ${error.code ?? error.message}`,
-        ),
+// One connection; `AUTH` and `SELECT` succeed before any other command is
+// written, so a command never runs as the wrong user or in the wrong database.
+async function open(url, timeoutMs) {
+  const { host, port, setup } = address(url)
+  const where = `${host}:${port}`
+  const socket = connect({ host, port })
+  const pending = []
+  let buffer = Buffer.alloc(0)
+  let failure
+  const fail = (error) => {
+    if (failure) return
+    failure = error
+    socket.destroy()
+    for (const { reject } of pending.splice(0)) reject(error)
+  }
+  socket.setTimeout(timeoutMs, () =>
+    fail(new RedisError(`Redis at ${where} timed out`)),
+  )
+  socket.once("error", (error) =>
+    fail(
+      new RedisError(
+        `Redis at ${where} is unreachable: ${error.code ?? error.message}`,
       ),
-    )
-    socket.on("data", (chunk) => {
-      buffer = Buffer.concat([buffer, chunk])
-      for (;;) {
-        const reply = parseReply(buffer)
+    ),
+  )
+  socket.once("close", () =>
+    fail(new RedisError(`Redis at ${where} closed the connection`)),
+  )
+  socket.on("data", (chunk) => {
+    buffer = Buffer.concat([buffer, chunk])
+    try {
+      while (pending.length) {
+        const reply = parseReply(buffer, 0, pending[0].raw)
         if (!reply) return
         buffer = buffer.subarray(reply.next)
-        if (reply.value instanceof RedisError) {
-          const command = all[replies.length][0]
-          return finish(
-            new RedisError(`${command} failed: ${reply.value.message}`),
-          )
-        }
-        replies.push(reply.value)
-        if (replies.length === all.length) return finish()
+        const { resolve, reject, name } = pending.shift()
+        if (reply.value instanceof RedisError)
+          reject(new RedisError(`${name} failed: ${reply.value.message}`))
+        else resolve(reply.value)
       }
-    })
-    socket.write(all.map(encode).join(""))
+      if (buffer.length)
+        throw new RedisError(`Redis at ${where} sent an unexpected reply`)
+    } catch (error) {
+      fail(error)
+    }
   })
+  const send = (args, raw = false) =>
+    failure
+      ? Promise.reject(failure)
+      : new Promise((resolve, reject) => {
+          pending.push({ resolve, reject, raw, name: String(args[0]) })
+          socket.write(encode(args))
+        })
+  try {
+    for (const args of setup) await send(args)
+  } catch (error) {
+    fail(error)
+    throw error
+  }
+  return {
+    send,
+    close() {
+      failure ??= new RedisError("closed")
+      socket.destroy()
+    },
+  }
 }
 
-export const redisCommand = async (url, ...args) =>
-  (await redisCommands(url, [args]))[0]
+export async function withRedis(url, use, timeoutMs = 10_000) {
+  const connection = await open(url, timeoutMs)
+  try {
+    return await use(connection.send)
+  } finally {
+    connection.close()
+  }
+}
 
-export async function scanKeys(url, pattern) {
+export const redisCommand = (url, ...args) =>
+  withRedis(url, (send) => send(args))
+
+export async function scan(send, pattern, raw = false) {
   const keys = []
   let cursor = "0"
   do {
-    const [next, batch] = await redisCommand(
-      url,
-      "SCAN",
-      cursor,
-      "MATCH",
-      pattern,
-      "COUNT",
-      "1000",
+    const [next, batch] = await send(
+      ["SCAN", cursor, "MATCH", pattern, "COUNT", "1000"],
+      raw,
     )
     keys.push(...batch)
-    cursor = next
+    cursor = next.toString()
   } while (cursor !== "0")
   return keys
 }
+
+export const scanKeys = (url, pattern, raw = false) =>
+  withRedis(url, (send) => scan(send, pattern, raw))

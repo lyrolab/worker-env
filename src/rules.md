@@ -15,8 +15,9 @@ You run your env end to end. Nobody else watches it, so when something in it bre
 
 Every env on the host shares one set of containers (databases, caches, search, auth, mail), defined by the compose file on the default branch. Your env lives inside them as its own database and key prefix.
 
-- `pnpm worker up` creates and starts any shared container that is missing or stopped. Whoever meets a broken one fixes it for everyone.
-- A shared container that runs but misbehaves: read `docker logs <container>`, then `docker restart <container>`. On a host where each user has a Docker daemon, a container another user runs is not in your `docker ps`: say so in your report rather than starting a second one.
+- `pnpm worker up` starts any shared service that nobody serves. Whoever meets a stopped one starts it for everyone.
+- When `pnpm worker up` says a service is down and last ran in another user's Docker daemon, that daemon holds its data and you cannot reach it: report it. Set `WORKER_ENV_STACK_TAKEOVER=1` only when your project's rules say the shared services hold nothing worth keeping.
+- A shared container that runs but misbehaves: when it is in your `docker ps`, read `docker logs <container>`, then `docker restart <container>`. When it is not (another user's daemon runs it), report it rather than start a second one.
 - Never stop or remove a shared container or its volumes, and never write to another env's database or keys: other envs are using them right now.
-- `pnpm worker up` creates shared containers from the default branch's compose file, but never recreates a running one: a recreated container loses what it keeps outside a volume for every env. When it reports one that runs from another definition, say so in your report and carry on.
-- Your branch changes the compose file (a new image, a new service, other settings)? Run what your branch needs as containers of your own, in a compose project named after your env id (in `.worker/runtime.json`) on ports of your own, and remove them and their volumes when you are done.
+- `pnpm worker up` never recreates a running shared container: that loses what it keeps outside a volume for every env. When it reports one created from another definition than the default branch, mention it in your report and carry on.
+- Your branch changes the compose file (a new image, a new service, other settings)? Run what your branch needs as containers of your own, in a compose project named after your checkout directory, on ports of your own. Nothing removes them for you: run `docker compose -p <project> down -v` when you are done.

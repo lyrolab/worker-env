@@ -213,3 +213,14 @@ test("setup and services may use the browser host", () => {
     /install uses unknown variable \$\{host\}/,
   )
 })
+
+test("a Redis resource needs a redis:// URL", () => {
+  assert.throws(
+    () =>
+      validateConfig({
+        ...valid(),
+        resources: { cache: { type: "redis", url: "rediss://localhost:6380" } },
+      }),
+    /resources\.cache\.url must be a redis:\/\/ URL/,
+  )
+})

@@ -3,7 +3,7 @@
 // worker-env stay out of reach.
 import pg from "pg"
 import { capture } from "./process.mjs"
-import { redisCommand, scanKeys } from "./redis.mjs"
+import { scan, withRedis } from "./redis.mjs"
 
 const ENV_ID_PATTERN = /^[a-z][a-z0-9-]*_worker_[0-9a-f]{12}$/
 const OWNER = "_worker_owner"
@@ -63,6 +63,7 @@ async function query(url, sql) {
   const client = new pg.Client({
     connectionString: url,
     connectionTimeoutMillis: 10_000,
+    query_timeout: 120_000,
   })
   client.on("error", () => {})
   try {
@@ -153,42 +154,56 @@ function mongo({ container, url }) {
 
 function redis({ url }) {
   const ownerKey = (id) => `${id}:${OWNER}`
+  const connected = async (label, use) => {
+    try {
+      return await withRedis(url, use)
+    } catch (error) {
+      throw new ResourceError(
+        label ? `${label}: ${error.message}` : error.message,
+      )
+    }
+  }
   const provider = {
-    async check(label) {
-      try {
-        await redisCommand(url, "PING")
-      } catch (error) {
-        throw new ResourceError(`${label}: ${error.message}`)
-      }
-    },
+    check: (label) => connected(label, (send) => send(["PING"])),
     values: (id) => ({ prefix: id, url }),
     create: (id, owner) => provider.recordOwner(id, owner),
     async recordOwner(id, owner) {
       assertEnvId(id)
-      await redisCommand(url, "SET", ownerKey(id), JSON.stringify(owner))
-    },
-    // Ids are unique and every key of the env starts with its id, so the id
-    // alone is a safe pattern.
-    async drop(id) {
-      assertEnvId(id)
-      const keys = await scanKeys(url, `${id}*`)
-      for (let index = 0; index < keys.length; index += 500)
-        await redisCommand(url, "UNLINK", ...keys.slice(index, index + 500))
-    },
-    async list(name) {
-      const keys = await scanKeys(url, `${name}_worker_*`)
-      const ids = [
-        ...new Set(
-          keys.map((key) => idsOf(name).exec(key)?.[0]).filter(Boolean),
-        ),
-      ]
-      return Promise.all(
-        ids.map(async (id) => ({
-          id,
-          owner: parseOwner(await redisCommand(url, "GET", ownerKey(id))),
-        })),
+      await connected(undefined, (send) =>
+        send(["SET", ownerKey(id), JSON.stringify(owner)]),
       )
     },
+    // Ids are unique and every key of the env starts with its id, so the id
+    // alone is a safe pattern. The owner key goes last: if teardown fails
+    // halfway, collection still finds the env and finishes it.
+    async drop(id) {
+      assertEnvId(id)
+      const owner = Buffer.from(ownerKey(id))
+      await connected(undefined, async (send) => {
+        const keys = (await scan(send, `${id}*`, true)).filter(
+          (key) => !key.equals(owner),
+        )
+        for (let index = 0; index < keys.length; index += 500)
+          await send(["UNLINK", ...keys.slice(index, index + 500)])
+        await send(["UNLINK", owner])
+      })
+    },
+    list: (name) =>
+      connected(undefined, async (send) => {
+        const keys = await scan(send, `${name}_worker_*`)
+        const ids = [
+          ...new Set(
+            keys.map((key) => idsOf(name).exec(key)?.[0]).filter(Boolean),
+          ),
+        ]
+        const records = []
+        for (const id of ids)
+          records.push({
+            id,
+            owner: parseOwner(await send(["GET", ownerKey(id)])),
+          })
+        return records
+      }),
   }
   return provider
 }

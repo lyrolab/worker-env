@@ -2,7 +2,7 @@
 
 Private, isolated dev environments for coding agents. One idempotent command starts every service of a checkout on its own ports and browser origin, under a detached supervisor; another stops it.
 
-Node built-ins only, no runtime dependencies. Requires Node 22 or later on macOS or Linux.
+One runtime dependency, the `pg` Postgres driver. Requires Node 22 or later on macOS or Linux, and `git` and Docker Compose for a [shared stack](#shared-stack).
 
 ## Commands
 
@@ -43,13 +43,13 @@ Each checkout runs at most one env; separate checkouts (clones or worktrees) run
 export default {
   name: "my-app",
   install: ["pnpm install --frozen-lockfile --prefer-offline"],
+  stack: { compose: "docker-compose.yml" },
   resources: {
     db: {
       type: "postgres",
-      container: "my-app-postgres",
       url: "postgres://postgres:postgres@localhost:5432",
     },
-    cache: { type: "redis", container: "my-app-redis" },
+    cache: { type: "redis", url: "redis://localhost:6379" },
   },
   setup: [
     {
@@ -68,7 +68,7 @@ export default {
         PORT: "${port}",
         FRONTEND_URL: "${web.origin}",
         DATABASE_URL: "${db.url}",
-        REDIS_URL: "redis://localhost:6379",
+        REDIS_URL: "${cache.url}",
         REDIS_PREFIX: "${cache.prefix}",
       },
       health: "/health",
@@ -163,14 +163,18 @@ stack: { compose: "docker-compose.yml", project: "my-app", ref: "origin/main" }
 | `project` | config `name` | Compose project name (lowercase letters, digits, `-`, `_`). Containers and volumes belong to this project. |
 | `ref`     | `origin/main` | Git ref that defines the stack. A ref under a remote is fetched first; a failed fetch uses the local copy. |
 
-The stack belongs to no checkout. `worker up` checks out `ref` as a detached git worktree in `<cache>/worker-env/stacks/<project>` (the cache directory of [`worker verify`](#heavy-command-slots)) and runs compose there, so bind mounts never point into a worker checkout and a branch's compose edits reach the stack only once merged. Under a lock per user (`<project>.lock` beside it), every `worker up`:
+The stack belongs to no checkout. `worker up` keeps a clone of the remote that `ref` names in `<cache>/worker-env/stacks/<project>` (the cache directory of [`worker verify`](#heavy-command-slots)), checked out at `ref`, and runs compose there, so bind mounts never point into a worker checkout and a branch's compose edits reach the stack only once merged. The clone holds committed files only: a bind mount of an ignored file or build output finds nothing there. It is never deleted, since running containers may bind-mount its files; a directory there that is not a clone of the same repository fails `worker up`.
 
-1. Fetches `ref` and moves the stack checkout to it.
-2. Finds the services nobody serves: a service is up when every port it publishes accepts connections on the host, whichever Docker daemon or user runs it. A service that publishes no port (a one-shot that creates a bucket, a worker) starts with the services it depends on; one without dependencies is up when the caller's daemon runs it.
-3. Starts those with `docker compose -p <project> up --detach --no-recreate --wait <services>` in the caller's daemon. When that fails because another user started them meanwhile, it checks again and carries on.
-4. Compares each running container of the caller's daemon with the definition at `ref` and names those that differ. It never recreates them: a recreated container loses what it keeps outside a volume, such as a Keycloak realm configured at runtime, for every env at once.
+Under a lock per user (`<project>.lock` beside it, a kernel lock that dies with its holder), every `worker up` whose checkout has no live env:
 
-worker-env never stops or removes stack containers or volumes.
+1. Fetches `ref` into the clone and checks it out. When the fetch fails, it keeps the last fetched copy.
+2. Finds the services nobody serves. A service is up when every port it publishes accepts connections on the host, whichever Docker daemon or user runs it. A service that publishes no port (a one-shot that creates a bucket, a worker) starts with the services it depends on; one without dependencies is up when the caller's daemon runs it.
+3. Starts them in the caller's daemon with `docker compose -p <project> up --detach --no-recreate --no-deps`, with `--wait` for services that publish ports, then the others. A dependency that another daemon serves is never started a second time. When the start fails because another user started the same services meanwhile, it carries on.
+4. Names the running containers of the caller's daemon that were created from another definition than `ref`. It never recreates them: a recreated container loses what it keeps outside a volume, such as a Keycloak realm configured at runtime, for every env at once.
+
+On a host where each user runs a rootless Docker daemon, a service's data lives in the daemon that runs it. On Linux, `worker up` reads which user listens on each served port from `/proc/net/tcp` and records it in `/var/tmp/worker-env/stacks/<project>.json` (`WORKER_ENV_STACK_OWNERS_DIR` moves it), which every user of the host shares. When a service is down, last ran in another user's daemon, and the caller's daemon has no container for it, `worker up` fails and names that user, rather than start an empty copy that would take the port. `WORKER_ENV_STACK_TAKEOVER=1` starts the copy anyway.
+
+worker-env never stops or removes stack containers, and never removes volumes.
 
 ## Idle stop and collection
 

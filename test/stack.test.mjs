@@ -8,21 +8,22 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs"
+import { spawn } from "node:child_process"
 import { once } from "node:events"
 import { createServer } from "node:net"
-import { freePort } from "../src/process.mjs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { after, describe, test } from "node:test"
-import { capture } from "../src/process.mjs"
+import { after, beforeEach, describe, test } from "node:test"
+import { capture, freePort } from "../src/process.mjs"
 import {
-  StackError,
   driftedServices,
+  elsewhere,
   ensureStack,
-  resolveRef,
+  listenerUids,
+  remoteKey,
   servicesDown,
   stackDir,
-  syncCheckout,
+  syncStack,
   withStackLock,
 } from "../src/stack.mjs"
 
@@ -61,63 +62,96 @@ function repos() {
   return { origin, clone }
 }
 
-describe("resolveRef", () => {
-  test("fetches a remote ref before resolving it", () => {
+describe("syncStack", () => {
+  const stack = () => join(tempDir(), "stacks", "my-app")
+
+  test("clones the ref, then follows it, whatever the checkout's branch has", () => {
     const { origin, clone } = repos()
+    commit(clone, { "compose.yml": "branch edit\n" })
+    const dir = stack()
+    assert.equal(
+      syncStack(clone, dir, "origin/main", () => {}),
+      git(origin, "rev-parse", "HEAD"),
+    )
+    assert.equal(readFileSync(join(dir, "compose.yml"), "utf8"), "v1\n")
+
     const second = commit(origin, { "compose.yml": "v2\n" })
     assert.equal(
-      resolveRef(clone, "origin/main", () => {}),
+      syncStack(clone, dir, "origin/main", () => {}),
+      second,
+    )
+    assert.equal(readFileSync(join(dir, "compose.yml"), "utf8"), "v2\n")
+  })
+
+  test("works from any clone and outlives the one that created it", () => {
+    const { origin, clone } = repos()
+    const dir = stack()
+    syncStack(clone, dir, "origin/main", () => {})
+    rmSync(clone, { recursive: true })
+    const other = tempDir()
+    rmSync(other, { recursive: true })
+    assert.ok(capture("git", ["clone", "-q", origin, other]).ok)
+    const second = commit(origin, { "compose.yml": "v2\n" })
+    assert.equal(
+      syncStack(other, dir, "origin/main", () => {}),
       second,
     )
   })
 
-  test("falls back to the local copy when the fetch fails", () => {
+  test("uses the last fetched copy when the fetch fails", () => {
     const { origin, clone } = repos()
-    const local = git(clone, "rev-parse", "origin/main")
+    const dir = stack()
+    const first = syncStack(clone, dir, "origin/main", () => {})
     rmSync(origin, { recursive: true })
     const logs = []
     assert.equal(
-      resolveRef(clone, "origin/main", (line) => logs.push(line)),
-      local,
+      syncStack(clone, dir, "origin/main", (line) => logs.push(line)),
+      first,
     )
-    assert.match(logs[0], /Could not fetch origin\/main, using the local copy/)
-  })
-
-  test("refuses a ref that is not a commit", () => {
-    const { clone } = repos()
-    assert.throws(() => resolveRef(clone, "origin/nope", () => {}), StackError)
-  })
-})
-
-describe("syncCheckout", () => {
-  test("checks the ref out once, then moves it, whatever the checkout's branch has", () => {
-    const { origin, clone } = repos()
-    commit(clone, { "compose.yml": "branch edit\n" })
-    const dir = join(tempDir(), "stacks", "my-app")
-    mkdirSync(join(dir, ".."), { recursive: true })
-
-    const first = resolveRef(clone, "origin/main", () => {})
-    syncCheckout(clone, dir, first)
-    assert.equal(readFileSync(join(dir, "compose.yml"), "utf8"), "v1\n")
-
-    const second = commit(origin, { "compose.yml": "v2\n" })
-    syncCheckout(
-      clone,
-      dir,
-      resolveRef(clone, "origin/main", () => {}),
+    assert.match(
+      logs[0],
+      /Could not fetch origin\/main, using the last fetched copy/,
     )
-    assert.equal(git(dir, "rev-parse", "HEAD"), second)
-    assert.equal(readFileSync(join(dir, "compose.yml"), "utf8"), "v2\n")
   })
 
-  test("replaces a directory that is not the stack checkout", () => {
+  test("refuses a ref that is not a remote branch", () => {
     const { clone } = repos()
-    const dir = join(tempDir(), "my-app")
-    mkdirSync(dir)
-    writeFileSync(join(dir, "leftover"), "")
-    syncCheckout(clone, dir, git(clone, "rev-parse", "origin/main"))
-    assert.ok(!existsSync(join(dir, "leftover")))
-    assert.equal(readFileSync(join(dir, "compose.yml"), "utf8"), "v1\n")
+    assert.throws(
+      () => syncStack(clone, stack(), "main", () => {}),
+      /must name a branch of a remote/,
+    )
+    assert.throws(
+      () => syncStack(clone, stack(), "origin/nope", () => {}),
+      /origin\/nope is not a branch/,
+    )
+  })
+
+  test("never deletes a directory it did not clone, nor a clone of another repository", () => {
+    const { clone } = repos()
+    const dir = stack()
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, "data"), "kept")
+    assert.throws(
+      () => syncStack(clone, dir, "origin/main", () => {}),
+      /is not a git clone/,
+    )
+    assert.equal(readFileSync(join(dir, "data"), "utf8"), "kept")
+
+    const other = repos()
+    const used = stack()
+    syncStack(other.clone, used, "origin/main", () => {})
+    assert.throws(
+      () => syncStack(clone, used, "origin/main", () => {}),
+      /is a clone of .*, not /,
+    )
+  })
+
+  test("names one repository whatever the URL form", () => {
+    const key = remoteKey("https://github.com/lyrolab/cotto")
+    assert.equal(remoteKey("git@github.com:lyrolab/cotto.git"), key)
+    assert.equal(remoteKey("ssh://git@github.com/lyrolab/cotto.git"), key)
+    assert.equal(remoteKey("https://github.com/LyroLab/Cotto/"), key)
+    assert.notEqual(remoteKey("https://github.com/lyrolab/tasks"), key)
   })
 })
 
@@ -140,15 +174,55 @@ describe("withStackLock", () => {
       }),
       /boom/,
     )
-    assert.ok(!existsSync(lock))
+    assert.equal(await withStackLock(lock, async () => "ran", 1), "ran")
   })
 
-  test("takes over a lock whose holder died", async () => {
+  test("a holder killed by SIGKILL leaves no stale lock", async () => {
     const lock = join(tempDir(), "my-app.lock")
-    mkdirSync(lock)
-    writeFileSync(join(lock, "owner"), "999999999")
-    assert.equal(await withStackLock(lock, async () => "ran", 2000), "ran")
+    const holder = spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import { withStackLock } from ${JSON.stringify(new URL("../src/stack.mjs", import.meta.url).href)}
+         await withStackLock(${JSON.stringify(lock)}, async () => { console.log("held"); await new Promise(() => {}) })`,
+      ],
+      { stdio: ["ignore", "pipe", "inherit"] },
+    )
+    await once(holder.stdout, "data")
+    await assert.rejects(
+      withStackLock(lock, async () => {}, 0),
+      /Timed out/,
+    )
+    holder.kill("SIGKILL")
+    await once(holder, "exit")
+    assert.equal(await withStackLock(lock, async () => "ran", 5), "ran")
   })
+})
+
+test("a down service whose data lives in another user's daemon is not started here", () => {
+  const owners = { db: 1101, cache: 1004, web: 1101 }
+  assert.deepEqual(
+    elsewhere({
+      down: ["db", "cache", "web", "mail"],
+      owners,
+      me: 1004,
+      hasContainer: (service) => service === "web",
+    }),
+    ["db"],
+  )
+})
+
+test("finds the user listening on a port", async () => {
+  const server = createServer().listen(0, "127.0.0.1")
+  await once(server, "listening")
+  try {
+    const uids = listenerUids(server.address().port)
+    if (process.platform === "linux") assert.deepEqual(uids, [process.getuid()])
+    else assert.deepEqual(uids, [])
+  } finally {
+    server.close()
+  }
 })
 
 test("stacks live in the worker-env cache directory", () => {
@@ -177,6 +251,17 @@ describe(
         "{{.ID}} {{.State}}",
       ).stdout
 
+    const removeProject = () => {
+      const ids = docker(
+        "ps",
+        "--all",
+        "--quiet",
+        "--filter",
+        `label=com.docker.compose.project=${project}`,
+      ).stdout
+      if (ids) docker("rm", "--force", ...ids.split("\n"))
+    }
+    beforeEach(removeProject)
     after(() => {
       const ids = docker(
         "ps",
@@ -198,7 +283,7 @@ describe(
           root: clone,
           stack,
           log: (line) => logs.push(line),
-          env: { XDG_CACHE_HOME: cache },
+          env: { XDG_CACHE_HOME: cache, WORKER_ENV_STACK_OWNERS_DIR: cache },
         })
 
       await run()
@@ -248,7 +333,7 @@ describe(
           root: clone,
           stack,
           log: () => {},
-          env: { XDG_CACHE_HOME: cache },
+          env: { XDG_CACHE_HOME: cache, WORKER_ENV_STACK_OWNERS_DIR: cache },
         })
       await run()
       assert.deepEqual(await servicesDown(dir, stack), [])
@@ -279,6 +364,59 @@ describe(
       )
     })
 
+    test("starts a down service without its dependency that something else serves", async () => {
+      const served = createServer().listen(0, "127.0.0.1")
+      await once(served, "listening")
+      const port = await freePort()
+      try {
+        const { origin, clone } = repos()
+        commit(origin, {
+          "compose.yml": [
+            "services:",
+            "  db:",
+            "    image: busybox:1.36",
+            "    command: httpd -f -p 80",
+            "    ports:",
+            `      - "127.0.0.1:${served.address().port}:80"`,
+            "  app:",
+            "    image: busybox:1.36",
+            "    command: httpd -f -p 80",
+            "    stop_grace_period: 1s",
+            "    depends_on: [db]",
+            "    ports:",
+            `      - "127.0.0.1:${port}:80"`,
+            "",
+          ].join("\n"),
+        })
+        const cache = tempDir()
+        await ensureStack({
+          root: clone,
+          stack: { compose: "compose.yml", project, ref: "origin/main" },
+          log: () => {},
+          env: { XDG_CACHE_HOME: cache, WORKER_ENV_STACK_OWNERS_DIR: cache },
+        })
+        const states = docker(
+          "ps",
+          "--all",
+          "--filter",
+          `label=com.docker.compose.project=${project}`,
+          "--format",
+          '{{.Label "com.docker.compose.service"}} {{.State}}',
+        ).stdout
+        assert.equal(states, "app running")
+      } finally {
+        served.close()
+        const ids = docker(
+          "ps",
+          "--all",
+          "--quiet",
+          "--filter",
+          `label=com.docker.compose.project=${project}`,
+        ).stdout
+        if (ids) docker("rm", "--force", ...ids.split("\n"))
+      }
+    })
+
     test("leaves a service alone when something else serves its ports", async () => {
       const server = createServer().listen(0, "127.0.0.1")
       await once(server, "listening")
@@ -295,7 +433,7 @@ describe(
           root: clone,
           stack,
           log: () => {},
-          env: { XDG_CACHE_HOME: cache },
+          env: { XDG_CACHE_HOME: cache, WORKER_ENV_STACK_OWNERS_DIR: cache },
         })
         assert.deepEqual(await servicesDown(dir, stack), [])
         assert.equal(

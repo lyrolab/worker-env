@@ -51,11 +51,23 @@ const lockDir = (root) => join(root, ".worker", "dev.lock")
 
 export const readLockOwner = (root) => readJson(join(lockDir(root), "owner"))
 
+function ofAnotherUser(pid) {
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (error) {
+    return error.code === "EPERM"
+  }
+}
+
 // A reused pid would otherwise make an unrelated process look like this
-// checkout's supervisor.
+// checkout's supervisor. A live process whose command line is hidden (another
+// user's, on a host that mounts /proc with hidepid) counts as a supervisor:
+// dropping a live env's resources is worse than keeping a dead one's.
 export function isSupervisor(pid, root) {
   if (!isAlive(pid)) return false
   const command = commandLine(pid)
+  if (command === "") return ofAnotherUser(pid)
   return command.includes(SUPERVISOR_SCRIPT) && command.includes(root)
 }
 

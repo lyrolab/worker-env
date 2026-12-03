@@ -148,12 +148,15 @@ export async function up() {
   const config = await loadConfig(root)
   const state = stateDir(root)
 
+  const running = await existingEnv(root)
+  if (running) {
+    console.log(`Already running.\n${describe(running, root)}`)
+    return 0
+  }
+
   if (config.stack)
     try {
-      await ensureStack({
-        root,
-        stack: config.stack,
-      })
+      await ensureStack({ root, stack: config.stack })
     } catch (error) {
       if (!(error instanceof StackError)) throw error
       console.error(error.message)
@@ -161,12 +164,6 @@ export async function up() {
     }
 
   await collectDeadEnvs(root, config)
-
-  const running = await existingEnv(root)
-  if (running) {
-    console.log(`Already running.\n${describe(running, root)}`)
-    return 0
-  }
 
   if (!(await install(root, config, state))) return 1
 

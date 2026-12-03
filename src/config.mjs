@@ -127,6 +127,12 @@ function checkResources(resources, services) {
         checkString(value, `${path}.${key}`)
         if (key === "url" && !URL.canParse(value))
           fail(`${path}.url`, "must be a URL")
+        if (
+          key === "url" &&
+          resource.type === "redis" &&
+          new URL(value).protocol !== "redis:"
+        )
+          fail(`${path}.url`, "must be a redis:// URL")
         checked[key] = value
       }
       return [name, checked]
