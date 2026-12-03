@@ -17,7 +17,11 @@ import { VerifyError, acquire, cacheDir } from "./verify.mjs"
 
 export class StackError extends Error {}
 
-const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: "0" }
+const GIT_ENV = {
+  ...process.env,
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? "ssh -o BatchMode=yes",
+}
 const git = (cwd, args) =>
   capture("git", ["-C", cwd, ...args], { env: GIT_ENV, stdio: "pipe" })
 
@@ -252,12 +256,19 @@ export async function inspectStack(dir, stack) {
   const served = {}
   const portless = []
   for (const [service, definition] of Object.entries(services)) {
-    const ports = (definition.ports ?? [])
-      .filter(({ published }) => /^\d+$/.test(published ?? ""))
-      .map(({ published, host_ip: hostIp }) => ({
-        port: Number(published),
-        host: ANY_ADDRESS.includes(hostIp ?? "") ? "127.0.0.1" : hostIp,
-      }))
+    const ports = (definition.ports ?? []).flatMap(
+      ({ published, host_ip: hostIp }) => {
+        const range = /^(\d+)(?:-(\d+))?$/.exec(published ?? "")
+        if (!range) return []
+        const host = ANY_ADDRESS.includes(hostIp ?? "") ? "127.0.0.1" : hostIp
+        const first = Number(range[1])
+        const last = Number(range[2] ?? range[1])
+        return Array.from({ length: last - first + 1 }, (_, index) => ({
+          port: first + index,
+          host,
+        }))
+      },
+    )
     if (!ports.length) {
       portless.push(service)
       continue
@@ -267,6 +278,12 @@ export async function inspectStack(dir, stack) {
     )
     if (!open.every(Boolean)) {
       down.add(service)
+      continue
+    }
+    // A container of this daemon is this user's, whoever listens: a rootful
+    // daemon's proxy listens as root.
+    if (containers(stack, service, ["status=running"]).length) {
+      served[service] = process.getuid?.()
       continue
     }
     const uids = [...new Set(ports.flatMap(({ port }) => listenerUids(port)))]
@@ -305,7 +322,7 @@ const readJson = (file) => {
 }
 
 // Best effort: the file lives in a directory every user may write to.
-function recordOwners(file, served) {
+export function recordOwners(file, served) {
   if (!Object.keys(served).length) return
   try {
     const owners = readJson(file)
@@ -313,12 +330,17 @@ function recordOwners(file, served) {
       Object.entries(served).every(([service, uid]) => owners[service] === uid)
     )
       return
+    // Only directories created here become writable by everyone, never an
+    // existing one such as a home directory.
     const parent = dirname(file)
-    mkdirSync(parent, { recursive: true })
-    for (const dir of [dirname(parent), parent])
-      try {
-        chmodSync(dir, 0o1777)
-      } catch {}
+    const created = mkdirSync(parent, { recursive: true })
+    if (created)
+      for (let dir = parent; ; dir = dirname(dir)) {
+        try {
+          chmodSync(dir, 0o1777)
+        } catch {}
+        if (dir === created) break
+      }
     writeFileSync(file, `${JSON.stringify({ ...owners, ...served })}\n`)
     try {
       chmodSync(file, 0o666)
@@ -335,6 +357,16 @@ export const elsewhere = ({ down, owners, me, hasContainer }) =>
       owners[service] !== me &&
       !hasContainer(service),
   )
+
+// A container left in `created` by a start that lost a race for the port never
+// held data, so it does not make this daemon the service's home.
+const ran = (stack, service) =>
+  containers(stack, service, [
+    "status=running",
+    "status=exited",
+    "status=paused",
+    "status=restarting",
+  ]).length > 0
 
 const userName = (uid) =>
   capture("getent", ["passwd", String(uid)]).stdout.split(":")[0] ||
@@ -380,7 +412,7 @@ export async function ensureStack({
         down,
         owners: readJson(owners),
         me,
-        hasContainer: (service) => containers(stack, service).length > 0,
+        hasContainer: (service) => ran(stack, service),
       })
       if (away.length && env.WORKER_ENV_STACK_TAKEOVER !== "1") {
         const users = [...new Set(away.map((s) => readJson(owners)[s]))]
@@ -400,8 +432,9 @@ export async function ensureStack({
         const takenElsewhere = down.every(
           (service) =>
             !again.down.includes(service) &&
-            again.served[service] !== undefined &&
-            again.served[service] !== me,
+            (portless.includes(service) ||
+              (again.served[service] !== undefined &&
+                again.served[service] !== me)),
         )
         if (!takenElsewhere) throw error
         log(`Another user started ${down.join(", ")} meanwhile`)

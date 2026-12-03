@@ -1,11 +1,13 @@
 import assert from "node:assert/strict"
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs"
 import { spawn } from "node:child_process"
@@ -20,6 +22,7 @@ import {
   elsewhere,
   ensureStack,
   listenerUids,
+  recordOwners,
   remoteKey,
   servicesDown,
   stackDir,
@@ -211,6 +214,21 @@ test("a down service whose data lives in another user's daemon is not started he
     }),
     ["db"],
   )
+})
+
+test("recording owners opens only the directories it creates", () => {
+  const home = tempDir()
+  chmodSync(home, 0o755)
+  const file = join(home, "owners", "stacks", "my-app.json")
+  recordOwners(file, { db: 1101 })
+  recordOwners(file, { cache: 1004 })
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {
+    db: 1101,
+    cache: 1004,
+  })
+  assert.equal(statSync(home).mode & 0o7777, 0o755)
+  assert.equal(statSync(join(home, "owners")).mode & 0o7777, 0o1777)
+  assert.equal(statSync(join(home, "owners", "stacks")).mode & 0o7777, 0o1777)
 })
 
 test("finds the user listening on a port", async () => {

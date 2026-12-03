@@ -103,7 +103,7 @@ async function open(url, timeoutMs) {
   socket.setTimeout(timeoutMs, () =>
     fail(new RedisError(`Redis at ${where} timed out`)),
   )
-  socket.once("error", (error) =>
+  socket.on("error", (error) =>
     fail(
       new RedisError(
         `Redis at ${where} is unreachable: ${error.code ?? error.message}`,
