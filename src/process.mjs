@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from "node:child_process"
 import { randomInt } from "node:crypto"
 import { closeSync, openSync, readlinkSync } from "node:fs"
-import { createServer } from "node:net"
+import { connect, createServer } from "node:net"
 
 export const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
 
@@ -57,6 +57,32 @@ const listening = (port) =>
     server.listen(port, "127.0.0.1", () => done(server))
   })
 
+// Whether something serves `port`, a server too busy to answer in time included.
+// It reads what the server says and lets it close: a reset could crash it.
+const answers = (port, host) =>
+  new Promise((done) => {
+    const socket = connect({ port, host, timeout: 1000 })
+    socket.resume()
+    socket.once("connect", () => {
+      socket.unref()
+      socket.end()
+      done(true)
+    })
+    socket.once("timeout", () => {
+      socket.destroy()
+      done(true)
+    })
+    socket.once("error", () => done(false))
+  })
+
+// Listens on `port` unless something has it. Listening alone does not tell on
+// macOS, where 127.0.0.1 can be taken from a server on every address.
+async function claimed(port) {
+  for (const host of ["127.0.0.1", "::1"])
+    if (await answers(port, host)) return undefined
+  return listening(port).catch(() => undefined)
+}
+
 const closed = (server) => new Promise((done) => server.close(done))
 
 // Below the ports systems hand out on their own: from 32768 on Linux, 49152 on
@@ -72,9 +98,9 @@ export async function heldPort({ from, to } = PRIVATE_PORTS) {
   const first = randomInt(pairs)
   for (let index = 0; index < pairs; index++) {
     const port = from + 2 * ((first + index) % pairs)
-    const guard = await listening(port + 1).catch(() => undefined)
+    const guard = await claimed(port + 1)
     if (!guard) continue
-    const held = await listening(port).catch(() => undefined)
+    const held = await claimed(port)
     if (held) {
       guard.unref()
       return { port, release: () => closed(held) }
