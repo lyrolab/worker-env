@@ -79,23 +79,32 @@ test("no other supervisor gets a private port between its release and the servic
   await assert.rejects(heldPort(pair), /No free port/)
 })
 
-// What a server on `port` says to a local client, undefined when none listens.
+// What a server on `port` says to a local client within a second, undefined
+// when none listens.
 const greeting = (port) =>
   new Promise((done) => {
     let text = ""
-    connect(port, "127.0.0.1")
+    const socket = connect(port, "127.0.0.1")
+    const settle = (result) => {
+      clearTimeout(timer)
+      socket.destroy()
+      done(result)
+    }
+    const timer = setTimeout(() => settle(text), 1000)
+    socket
       .setEncoding("utf8")
       .on("data", (chunk) => (text += chunk))
-      .once("end", () => done(text))
-      .once("error", () => done(undefined))
+      .once("end", () => settle(text))
+      .once("error", () => settle(undefined))
   })
 
 async function unusedPair() {
-  for (;;) {
+  for (let attempt = 0; attempt < 20; attempt++) {
     const from = 24_000 + 2 * randomInt(4_000)
     const greetings = [await greeting(from), await greeting(from + 1)]
     if (greetings.every((text) => text === undefined)) return from
   }
+  throw new Error("No unused pair of ports in 20 attempts")
 }
 
 // macOS lets a server listen on 127.0.0.1 at a port that another one serves on

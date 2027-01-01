@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
 import {
   chmodSync,
   cpSync,
@@ -185,22 +186,74 @@ describe("worker up with paid services", { concurrency: true }, () => {
     assert.match(await ok(worker(dir, ["up"], MODES)), /Already running/)
   })
 
+  const stateFiles = (dir) =>
+    ["runtime.json", "sets.json"].map((name) => join(dir, ".worker", name))
+  const assertClosed = (files) => {
+    for (const file of files)
+      assert.equal(statSync(file).mode & 0o777, 0o600, file)
+  }
+  async function leftOpen() {
+    const dir = checkout()
+    await ok(worker(dir, ["up"], MODES))
+    await ok(worker(dir, ["down", "--keep"], MODES))
+    const files = stateFiles(dir).flatMap((file) => [file, `${file}.tmp`])
+    for (const file of files) {
+      if (!existsSync(file)) writeFileSync(file, "{}")
+      chmodSync(file, 0o644)
+    }
+    return { dir, files }
+  }
+
   for (const args of [["status"], ["down"], ["down", "--keep"]])
     test(`${args.join(" ")} closes state files an older version left open`, async () => {
-      const dir = checkout()
-      await ok(worker(dir, ["up"], MODES))
-      await ok(worker(dir, ["down", "--keep"], MODES))
-      const files = ["runtime.json", "sets.json"]
-        .flatMap((name) => [name, `${name}.tmp`])
-        .map((name) => join(dir, ".worker", name))
-      for (const file of files) {
-        if (!existsSync(file)) writeFileSync(file, "{}")
-        chmodSync(file, 0o644)
-      }
+      const { dir, files } = await leftOpen()
       await worker(dir, args, MODES)
-      for (const file of files.filter(existsSync))
-        assert.equal(statSync(file).mode & 0o777, 0o600, file)
+      assertClosed(files.filter(existsSync))
     })
+
+  for (const args of [["up"], ["up", "--fakes"]])
+    test(`${args.join(" ")} closes them even when the config fails to load`, async () => {
+      const { dir, files } = await leftOpen()
+      writeFileSync(join(dir, "worker.config.mjs"), 'throw new Error("broken")')
+      assert.equal((await worker(dir, args, MODES)).code, 1)
+      assertClosed(files)
+    })
+
+  test("down --keep closes what an older supervisor writes as it stops", async () => {
+    const dir = checkout()
+    const script = join(dir, "older", "supervisor.mjs")
+    mkdirSync(join(dir, "older"))
+    mkdirSync(join(dir, ".worker", "dev.lock"), { recursive: true })
+    writeFileSync(
+      script,
+      `import { chmodSync, rmSync, writeFileSync } from "node:fs"
+const { pid } = process
+const root = process.argv[2]
+const write = (status) => {
+  for (const [name, value] of [
+    ["runtime.json", { pid, root, mode: "development", status }],
+    ["sets.json", { root, sets: {} }],
+  ]) {
+    writeFileSync(\`\${root}/.worker/\${name}\`, JSON.stringify(value))
+    chmodSync(\`\${root}/.worker/\${name}\`, 0o644)
+  }
+}
+setTimeout(() => process.exit(1), 30_000)
+process.on("SIGUSR2", () => {
+  write("stopped")
+  rmSync(\`\${root}/.worker/dev.lock\`, { recursive: true })
+  process.exit()
+})
+write("running")
+writeFileSync(\`\${root}/.worker/dev.lock/owner\`, JSON.stringify({ pid }))
+`,
+    )
+    const older = spawn(process.execPath, [script, dir], { stdio: "inherit" })
+    await waitFor(() => liveSupervisor(dir) === older.pid)
+    await ok(worker(dir, ["down", "--keep"], MODES))
+    assert.equal(runtime(dir).status, "stopped", "it wrote as it stopped")
+    assertClosed(stateFiles(dir))
+  })
 
   test("refuses unknown options and --fresh on the development data", async () => {
     const dir = checkout()
