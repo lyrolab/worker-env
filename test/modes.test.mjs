@@ -1,0 +1,1014 @@
+import assert from "node:assert/strict"
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { after, describe, test } from "node:test"
+import pg from "pg"
+import { passThrough } from "../src/passthrough.mjs"
+import { capture, freePort, isAlive, sleep } from "../src/process.mjs"
+import { redisCommand, scanKeys } from "../src/redis.mjs"
+import { provider } from "../src/resources.mjs"
+import { readSets, writeSets } from "../src/sets.mjs"
+import {
+  handOverRequest,
+  liveSupervisor,
+  requestHandOver,
+  writeRuntime,
+} from "../src/state.mjs"
+import {
+  checkout,
+  removeCheckouts,
+  runtime,
+  servicePids,
+  startWorker,
+  waitFor,
+  worker,
+} from "../support/checkouts.mjs"
+
+const {
+  WORKER_ENV_TEST_POSTGRES_URL: POSTGRES,
+  WORKER_ENV_TEST_REDIS_URL: REDIS,
+  WORKER_ENV_TEST_MONGO: MONGO,
+  WORKER_ENV_TEST_TYPESENSE_URL: TYPESENSE,
+  WORKER_ENV_TEST_TYPESENSE_API_KEY: TYPESENSE_API_KEY,
+} = process.env
+const NAME = "modes-app"
+const MODES = { FIXTURE_NAME: NAME, FIXTURE_MODES: "1" }
+const KEY = { FIXTURE_IMAGES_KEY: "real-key" }
+
+after(() => removeCheckouts(MODES))
+
+async function ok(result) {
+  const { code, stdout, stderr } = await result
+  assert.equal(code, 0, `${stdout}\n${stderr}`)
+  return stdout
+}
+
+const images = async (dir) => {
+  const response = await fetch(`${runtime(dir).services.api.url}/images`)
+  return response.json()
+}
+
+// Nothing holds a saved port between two supervisors, so another program may
+// take it meanwhile, which the log then tells.
+function assertSameOrigin(dir, before) {
+  const { port, origin } = before.services.web
+  const log = readFileSync(join(dir, ".worker", "supervisor.log"), "utf8")
+  if (!log.includes(`Port ${port} of web was taken`))
+    assert.equal(runtime(dir).services.web.origin, origin)
+}
+
+describe("worker up with paid services", { concurrency: true }, () => {
+  test("a paid service is real when its key is set", async () => {
+    const dir = checkout()
+    const stdout = await ok(worker(dir, ["up"], { ...MODES, ...KEY }))
+    assert.match(
+      stdout,
+      /paid service images {2}real {3}\(FIXTURE_IMAGES_KEY is set\)/,
+    )
+    assert.ok(!stdout.includes("real-key"), "the key is never printed")
+    const { mode, paidServices, services } = runtime(dir)
+    assert.equal(mode, "development")
+    assert.deepEqual(paidServices, {
+      images: { key: "FIXTURE_IMAGES_KEY", state: "real" },
+    })
+    assert.deepEqual(Object.keys(services), ["api", "web"])
+    assert.deepEqual(await images(dir), {
+      url: "https://images.example",
+      key: "real-key",
+    })
+  })
+
+  test("a paid service is fake when its key is missing or blank", async () => {
+    const dir = checkout()
+    const stdout = await ok(
+      worker(dir, ["up"], { ...MODES, FIXTURE_IMAGES_KEY: " " }),
+    )
+    assert.match(
+      stdout,
+      /paid service images {2}fake {3}\(FIXTURE_IMAGES_KEY is not set\)/,
+    )
+    assert.deepEqual(await images(dir), {
+      url: `${runtime(dir).services.api.url}/fake-images`,
+      key: "",
+    })
+  })
+
+  test("--fakes hides a key that is set and starts the services only for fakes", async () => {
+    const dir = checkout()
+    const stdout = await ok(
+      worker(dir, ["up", "--fakes"], { ...MODES, ...KEY }),
+    )
+    assert.match(stdout, /is running with fakes/)
+    assert.match(stdout, /paid service images {2}fake {3}\(--fakes\)/)
+    const { mode, services } = runtime(dir)
+    assert.equal(mode, "fakes")
+    assert.deepEqual(Object.keys(services), ["api", "web", "built"])
+    assert.deepEqual(await images(dir), {
+      url: `${services.api.url}/fake-images`,
+      key: "",
+    })
+    assert.match(
+      await ok(worker(dir, ["up", "--fakes"], { ...MODES, ...KEY })),
+      /Already running/,
+    )
+    assert.equal(readSets(dir).fakes.ready, false, "nothing was switched")
+  })
+
+  test("each mode keeps its id and origins, and is set up once", async () => {
+    const dir = checkout()
+    await ok(worker(dir, ["up"], MODES))
+    const development = runtime(dir)
+    await ok(worker(dir, ["up", "--fakes"], MODES))
+    const fakes = runtime(dir)
+    assert.notEqual(fakes.id, development.id)
+    await ok(worker(dir, ["up"], MODES))
+    assert.equal(runtime(dir).id, development.id)
+    assertSameOrigin(dir, development)
+    await ok(worker(dir, ["up", "--fakes"], MODES))
+    assertSameOrigin(dir, fakes)
+    const ids = readFileSync(join(dir, "setup.txt"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => line.split(" ")[0])
+    assert.deepEqual(ids, [development.id, fakes.id])
+  })
+
+  test("a saved port that is free is kept", async () => {
+    const dir = checkout()
+    await ok(worker(dir, ["up"], MODES))
+    await ok(worker(dir, ["down", "--keep"], MODES))
+    // Ports the system gives nobody else, so they are free for certain.
+    const { development } = readSets(dir)
+    for (const name of Object.keys(development.ports))
+      development.ports[name] = await freePort()
+    writeSets(dir, { development })
+    for (const start of ["first", "second"]) {
+      await ok(worker(dir, ["up"], MODES))
+      for (const [name, { port }] of Object.entries(runtime(dir).services))
+        assert.equal(port, development.ports[name], `${name}, ${start} start`)
+      await ok(worker(dir, ["down", "--keep"], MODES))
+      assert.deepEqual(readSets(dir).development.ports, development.ports)
+    }
+  })
+
+  test("a config without paid services has fakes of its own too", async () => {
+    const dir = checkout()
+    const env = { FIXTURE_NAME: NAME }
+    const first = await ok(worker(dir, ["up"], env))
+    assert.ok(!first.includes("paid service"))
+    assert.equal(runtime(dir).paidServices, undefined)
+    await ok(worker(dir, ["up", "--fakes"], env))
+    assert.equal(runtime(dir).mode, "fakes")
+  })
+
+  test("status names the mode of an env an older version started", async () => {
+    const dir = checkout()
+    await ok(worker(dir, ["up"], MODES))
+    const { mode: _, ...older } = runtime(dir)
+    writeRuntime(dir, older)
+    const status = JSON.parse(await ok(worker(dir, ["status", "--json"])))
+    assert.equal(status.status, "running")
+    assert.equal(status.mode, "development")
+    assert.deepEqual(status.kept, {})
+    assert.match(await ok(worker(dir, ["up"], MODES)), /Already running/)
+  })
+
+  for (const args of [["status"], ["down"], ["down", "--keep"]])
+    test(`${args.join(" ")} closes state files an older version left open`, async () => {
+      const dir = checkout()
+      await ok(worker(dir, ["up"], MODES))
+      await ok(worker(dir, ["down", "--keep"], MODES))
+      const files = ["runtime.json", "sets.json"]
+        .flatMap((name) => [name, `${name}.tmp`])
+        .map((name) => join(dir, ".worker", name))
+      for (const file of files) {
+        if (!existsSync(file)) writeFileSync(file, "{}")
+        chmodSync(file, 0o644)
+      }
+      await worker(dir, args, MODES)
+      for (const file of files.filter(existsSync))
+        assert.equal(statSync(file).mode & 0o777, 0o600, file)
+    })
+
+  test("refuses unknown options and --fresh on the development data", async () => {
+    const dir = checkout()
+    for (const [args, message] of [
+      [["--fake"], /Unknown option --fake/],
+      [["--fresh"], /use it with --fakes/],
+    ]) {
+      const { code, stderr } = await worker(dir, ["up", ...args], MODES)
+      assert.equal(code, 1)
+      assert.match(stderr, message)
+    }
+  })
+})
+
+describe("--fakes never lets a key out", { concurrency: true }, () => {
+  const CANARY = "sk-canary-0123456789"
+  const fromEnvironment = () => ({ FIXTURE_IMAGES_KEY: CANARY })
+  const fromFile = (dir) => {
+    const file = join(dir, "keys.env")
+    writeFileSync(file, `FIXTURE_IMAGES_KEY=${CANARY}\n`)
+    return { FIXTURE_KEY_FILE: file }
+  }
+  const DUMP = { ...MODES, FIXTURE_DUMP_ENV: "1" }
+  const logs = (dir) =>
+    readdirSync(join(dir, ".worker"), { withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map(({ name }) => [
+        name,
+        readFileSync(join(dir, ".worker", name), "utf8"),
+      ])
+
+  function assertNoCanary(dir, { stdout, stderr }) {
+    for (const [name, text] of [
+      ["stdout", stdout],
+      ["stderr", stderr],
+      ...logs(dir),
+    ])
+      assert.ok(!text.includes(CANARY), `${name} holds the key`)
+  }
+
+  for (const [origin, keyFrom] of [
+    ["the environment", fromEnvironment],
+    ["a file the config loads", fromFile],
+  ]) {
+    test(`a key from ${origin} reaches no step, service, alias or log`, async () => {
+      const dir = checkout()
+      const env = { ...DUMP, ...keyFrom(dir) }
+      const result = await worker(dir, ["up", "--fakes"], env)
+      await ok(result)
+      const text = Object.fromEntries(logs(dir))
+      for (const log of ["install.log", "setup.log", "api.log"])
+        assert.match(
+          text[log] ?? "",
+          /IMAGES_INHERITED_ALIAS/,
+          `${log} holds the environment this test reads`,
+        )
+      assertNoCanary(dir, result)
+      if (process.platform === "linux")
+        for (const pid of [runtime(dir).pid, ...servicePids(dir)])
+          assert.ok(
+            !readFileSync(`/proc/${pid}/environ`, "utf8").includes(CANARY),
+          )
+
+      await ok(worker(dir, ["up"], env))
+      assert.equal((await images(dir)).key, CANARY, "development has the key")
+    })
+
+    for (const failure of [
+      { FIXTURE_FAIL_INSTALL: "1" },
+      { FIXTURE_FAIL_SETUP: "1" },
+      { FIXTURE_FAIL: "start" },
+    ])
+      test(`nor the output of ${Object.keys(failure)[0]}, from ${origin}`, async () => {
+        const dir = checkout()
+        const result = await worker(dir, ["up", "--fakes"], {
+          ...DUMP,
+          ...keyFrom(dir),
+          ...failure,
+        })
+        assert.equal(result.code, 1)
+        assertNoCanary(dir, result)
+      })
+  }
+
+  for (const [tool, env] of [
+    ["git", { CI: "" }],
+    ["docker", { CI: "true" }],
+  ])
+    test(`nor ${tool}, which starts the shared stack`, async () => {
+      const dir = checkout()
+      const bin = mkdtempSync(join(tmpdir(), "worker-env-bin-"))
+      try {
+        const seen = join(bin, "seen.txt")
+        writeFileSync(join(bin, tool), `#!/bin/sh\nenv >> ${seen}\nexit 1\n`, {
+          mode: 0o755,
+        })
+        const { code } = await worker(dir, ["up", "--fakes"], {
+          ...MODES,
+          ...fromEnvironment(),
+          ...env,
+          PATH: `${bin}:${process.env.PATH}`,
+          XDG_CACHE_HOME: bin,
+          FIXTURE_STACK_PROJECT: "never-started",
+        })
+        assert.equal(code, 1)
+        const text = readFileSync(seen, "utf8")
+        assert.match(text, /FIXTURE_IMAGES_KEY=\n/)
+        assert.ok(!text.includes(CANARY))
+      } finally {
+        rmSync(bin, { recursive: true, force: true })
+      }
+    })
+
+  test("a config that sets a key by itself is refused, without showing it", async () => {
+    const dir = checkout()
+    const result = await worker(dir, ["up", "--fakes"], {
+      ...MODES,
+      FIXTURE_KEY_OVERRIDE: CANARY,
+    })
+    assert.equal(result.code, 1)
+    assert.match(result.stderr, /FIXTURE_IMAGES_KEY got a value while/)
+    assert.ok(!`${result.stdout}${result.stderr}`.includes(CANARY))
+  })
+
+  test("a config that throws the key is refused, without showing it", async () => {
+    const dir = checkout()
+    writeFileSync(
+      join(dir, "worker.config.mjs"),
+      "throw new Error(process.env.FIXTURE_IMAGES_KEY)",
+    )
+    const result = await worker(dir, ["up", "--fakes"], {
+      ...MODES,
+      ...fromEnvironment(),
+    })
+    assert.equal(result.code, 1)
+    assert.match(result.stderr, /could not be loaded to learn the keys/)
+    assert.ok(!`${result.stdout}${result.stderr}`.includes(CANARY))
+  })
+})
+
+describe("switching requests", { concurrency: true }, () => {
+  test("up waits for a switch whose command was killed, then starts its mode", async () => {
+    const dir = checkout()
+    await ok(worker(dir, ["up"], MODES))
+    const { id, pid } = runtime(dir)
+    // Stopped, the supervisor cannot take the request yet.
+    process.kill(pid, "SIGSTOP")
+    const interrupted = startWorker(dir, ["up", "--fakes"], MODES)
+    await waitFor(() => handOverRequest(dir) === pid)
+    interrupted.child.kill("SIGKILL")
+    await interrupted.done
+    const next = startWorker(dir, ["up"], MODES)
+    let settled = false
+    void next.done.then(() => (settled = true))
+    await sleep(1500)
+    assert.equal(settled, false, "it does not trust an env about to stop")
+    process.kill(pid, "SIGCONT")
+    await ok(next.done)
+    assert.ok(!isAlive(pid))
+    assert.equal(runtime(dir).id, id)
+    assert.notEqual(runtime(dir).pid, pid)
+    assert.equal((await worker(dir, ["status"], MODES)).code, 0)
+  })
+
+  test("up completes a switch whose command died before it asked", async () => {
+    const dir = checkout()
+    await ok(worker(dir, ["up"], MODES))
+    const { id, pid } = runtime(dir)
+    requestHandOver(dir, pid)
+    await ok(worker(dir, ["up"], MODES))
+    assert.equal(runtime(dir).id, id)
+    assert.ok(!isAlive(pid))
+    assert.equal(handOverRequest(dir), undefined)
+  })
+
+  test("an env that cannot record its data keeps running", async () => {
+    const dir = checkout()
+    await ok(worker(dir, ["up"], MODES))
+    const { pid } = runtime(dir)
+    const blocker = join(dir, ".worker", "sets.json.tmp")
+    mkdirSync(blocker)
+    for (const args of [
+      ["up", "--fakes"],
+      ["down", "--keep"],
+    ]) {
+      const { code, stderr } = await worker(dir, args, MODES)
+      assert.equal(code, 1)
+      assert.match(stderr, /still runs as before/)
+      assert.ok(isAlive(pid))
+    }
+    assert.match(await ok(worker(dir, ["up"], MODES)), /Already running/)
+    rmSync(blocker, { recursive: true })
+    await ok(worker(dir, ["up", "--fakes"], MODES))
+  })
+})
+
+describe(
+  "data of the two modes",
+  {
+    concurrency: 4,
+    skip:
+      !(POSTGRES && REDIS) &&
+      "set WORKER_ENV_TEST_POSTGRES_URL and WORKER_ENV_TEST_REDIS_URL",
+  },
+  () => {
+    const DATA = {
+      ...MODES,
+      FIXTURE_POSTGRES_URL: POSTGRES,
+      FIXTURE_REDIS_URL: REDIS,
+    }
+
+    async function sql(id, text) {
+      const url = new URL(POSTGRES)
+      url.pathname = `/${id}`
+      const client = new pg.Client({ connectionString: url.href })
+      await client.connect()
+      try {
+        return (await client.query(text)).rows
+      } finally {
+        await client.end()
+      }
+    }
+    async function write(id, note) {
+      await sql(id, "CREATE TABLE IF NOT EXISTS notes (note text)")
+      await sql(id, `INSERT INTO notes VALUES ('${note}')`)
+      await redisCommand(REDIS, "SET", `${id}:note`, note)
+    }
+    async function read(id) {
+      const rows = await sql(id, "SELECT note FROM notes")
+      return {
+        rows: rows.map(({ note }) => note),
+        key: await redisCommand(REDIS, "GET", `${id}:note`),
+      }
+    }
+    const WRITTEN = { rows: ["written"], key: "written" }
+    const exists = async (id) =>
+      (
+        await provider({ type: "postgres", url: POSTGRES }).list(
+          id.split("_worker_")[0],
+        )
+      ).some((record) => record.id === id) ||
+      (await scanKeys(REDIS, `${id}*`)).length > 0
+
+    async function developed(env = DATA) {
+      const dir = checkout()
+      await ok(worker(dir, ["up"], env))
+      const { id } = runtime(dir)
+      await write(id, "written")
+      return { dir, id }
+    }
+    const status = async (dir) => {
+      const { stdout } = await worker(dir, ["status", "--json"], DATA)
+      const { status, mode, kept } = JSON.parse(stdout)
+      return { status, mode, kept }
+    }
+    // Another checkout's `worker up` collects what dead supervisors left.
+    const collectFromAnotherCheckout = async () => {
+      const dir = checkout()
+      await ok(worker(dir, ["up"], DATA))
+      await ok(worker(dir, ["down"], DATA))
+    }
+    async function assertResumed(dir, id) {
+      await collectFromAnotherCheckout()
+      await ok(worker(dir, ["up"], DATA))
+      assert.equal(runtime(dir).id, id)
+      assert.equal(runtime(dir).mode, "development")
+      assert.deepEqual(await read(id), WRITTEN)
+    }
+
+    test("development data survives a switch to fakes and back; down removes both", async () => {
+      const { dir, id } = await developed()
+      await ok(worker(dir, ["up", "--fakes"], DATA))
+      const fakes = runtime(dir).id
+      await write(fakes, "fake")
+      await assertResumed(dir, id)
+      await ok(worker(dir, ["up", "--fakes"], DATA))
+      assert.deepEqual(await read(fakes), { rows: ["fake"], key: "fake" })
+      const stdout = await ok(worker(dir, ["down"], DATA))
+      assert.match(stdout, /Removed the data of development and fakes/)
+      assert.equal(await exists(id), false)
+      assert.equal(await exists(fakes), false)
+      assert.deepEqual(readSets(dir), {})
+    })
+
+    test("--fresh empties the fakes only", async () => {
+      const { dir, id } = await developed()
+      await ok(worker(dir, ["up", "--fakes"], DATA))
+      const first = runtime(dir).id
+      await write(first, "fake")
+      await ok(worker(dir, ["up", "--fakes", "--fresh"], DATA))
+      const second = runtime(dir).id
+      assert.notEqual(second, first)
+      assert.equal(await exists(first), false)
+      await ok(worker(dir, ["up"], DATA))
+      await ok(worker(dir, ["up", "--fakes", "--fresh"], DATA))
+      assert.equal(await exists(second), false)
+      await assertResumed(dir, id)
+    })
+
+    for (const [what, failure] of [
+      ["a failed install", { FIXTURE_FAIL_INSTALL: "1" }],
+      ["a failed setup", { FIXTURE_FAIL_SETUP: "1" }],
+      ["a service that does not start", { FIXTURE_FAIL: "start" }],
+    ])
+      test(`development data survives ${what} of the fakes`, async () => {
+        const { dir, id } = await developed()
+        const { code, stderr } = await worker(dir, ["up", "--fakes"], {
+          ...DATA,
+          ...failure,
+        })
+        assert.equal(code, 1)
+        assert.match(stderr, /The development data .* is kept/)
+        const broken = runtime(dir).id
+        if (broken !== id) assert.equal(await exists(broken), false)
+        assert.deepEqual(Object.keys(readSets(dir)), ["development"])
+        assert.deepEqual(await status(dir), {
+          status: "stopped",
+          mode: undefined,
+          kept: { development: id },
+        })
+        await assertResumed(dir, id)
+      })
+
+    test("development data survives a failed switch back", async () => {
+      const { dir, id } = await developed()
+      await ok(worker(dir, ["up", "--fakes"], DATA))
+      const { code } = await worker(dir, ["up"], {
+        ...DATA,
+        FIXTURE_FAIL: "start",
+      })
+      assert.equal(code, 1)
+      await assertResumed(dir, id)
+    })
+
+    test("development data survives a service crash while fakes run", async () => {
+      const { dir, id } = await developed()
+      await ok(worker(dir, ["up", "--fakes"], DATA))
+      const { pid } = runtime(dir)
+      process.kill(servicePids(dir)[0], "SIGKILL")
+      await waitFor(() => !isAlive(pid))
+      await assertResumed(dir, id)
+    })
+
+    // From the first moment of the hand-over to the start of the fakes.
+    for (const delayMs of [0, 15, 60, 200, 450])
+      test(`development data survives SIGKILL of everything ${delayMs} ms after the data is held`, async () => {
+        const { dir, id } = await developed()
+        const old = runtime(dir).pid
+        const { child, done } = startWorker(dir, ["up", "--fakes"], DATA)
+        await waitFor(() => readSets(dir).development?.ready)
+        await sleep(delayMs)
+        child.kill("SIGKILL")
+        for (const pid of [old, liveSupervisor(dir)])
+          if (pid && isAlive(pid)) process.kill(pid, "SIGKILL")
+        await done
+        await assertResumed(dir, id)
+      })
+
+    test("development data survives when only the command is killed", async () => {
+      const { dir, id } = await developed()
+      const { child, done } = startWorker(dir, ["up", "--fakes"], DATA)
+      await waitFor(() => readSets(dir).development?.ready)
+      child.kill("SIGKILL")
+      await done
+      await assertResumed(dir, id)
+    })
+
+    test("development data survives SIGTERM of the supervisor while fakes run", async () => {
+      const { dir, id } = await developed()
+      await ok(worker(dir, ["up", "--fakes"], DATA))
+      const { pid } = runtime(dir)
+      process.kill(pid, "SIGTERM")
+      await waitFor(() => !isAlive(pid))
+      await assertResumed(dir, id)
+    })
+
+    test("development data survives opposite commands at the same time", async () => {
+      const { dir, id } = await developed()
+      await Promise.all([
+        worker(dir, ["up", "--fakes"], DATA),
+        worker(dir, ["up"], DATA),
+        worker(dir, ["up", "--fakes", "--fresh"], DATA),
+      ])
+      await assertResumed(dir, id)
+    })
+
+    // Postgres behind a port the test can close, then open again.
+    async function closablePostgres() {
+      const { hostname, port } = new URL(POSTGRES)
+      assert.match(hostname, /^(localhost|127\.0\.0\.1)$/)
+      const proxy = await passThrough(Number(port), () => {}, await freePort())
+      const url = new URL(POSTGRES)
+      url.port = proxy.port
+      return {
+        env: { ...DATA, FIXTURE_POSTGRES_URL: url.href },
+        proxy,
+        reopen: () => passThrough(Number(port), () => {}, proxy.port),
+      }
+    }
+
+    test("down before any switch fails while Postgres does not answer, then removes the data", async () => {
+      const { env: shared, proxy, reopen } = await closablePostgres()
+      const env = { ...shared, FIXTURE_NAME: "modes-outage" }
+      const { dir, id } = await developed(env)
+      proxy.close()
+      const failed = await worker(dir, ["down"], env)
+      assert.equal(failed.code, 1)
+      assert.match(failed.stderr, /stays on record/)
+      const { stdout } = await worker(dir, ["status", "--json"], env)
+      assert.deepEqual(JSON.parse(stdout).leftover, { development: id })
+      assert.ok(await exists(id))
+      const back = await reopen()
+      await ok(worker(dir, ["down"], env))
+      back.close()
+      assert.equal(await exists(id), false)
+      assert.deepEqual(readSets(dir), {})
+    })
+
+    for (const args of [["up"], ["up", "--fakes"]])
+      test(`down removes what a first ${args.join(" ")} left when its supervisor was killed`, async () => {
+        const dir = checkout()
+        const env = { ...DATA, FIXTURE_NAME: `modes-killed${args.length}` }
+        await ok(worker(dir, args, env))
+        const { id, pid } = runtime(dir)
+        const orphans = servicePids(dir)
+        process.kill(pid, "SIGKILL")
+        await waitFor(() => !isAlive(pid))
+        assert.ok(orphans.every(isAlive))
+        await ok(worker(dir, ["down"], env))
+        assert.ok(orphans.every((orphan) => !isAlive(orphan)))
+        assert.equal(await exists(id), false)
+      })
+
+    test("kept data is not resumed on another address, and stays removable", async () => {
+      const { dir, id } = await developed()
+      await ok(worker(dir, ["down", "--keep"], DATA))
+      const saved = readSets(dir)
+      const other = new URL(REDIS)
+      other.pathname = "/2"
+      const moved = { ...DATA, FIXTURE_REDIS_URL: other.href }
+      const { code, stderr } = await worker(dir, ["up"], moved)
+      assert.equal(code, 1)
+      assert.match(
+        stderr,
+        /cache \(redis at [^ ]*\/0\).* now has cache \(redis at [^ ]*\/2\).*Run with the config and variables it was created with/,
+      )
+      assert.deepEqual(readSets(dir), saved)
+      await assertResumed(dir, id)
+      await ok(worker(dir, ["down", "--keep"], DATA))
+      await ok(worker(dir, ["down"], moved))
+      assert.equal(await exists(id), false)
+    })
+
+    test("a switch refused for another address leaves the running mode up", async () => {
+      const { dir, id } = await developed()
+      await ok(worker(dir, ["up", "--fakes"], DATA))
+      const fakes = runtime(dir)
+      const other = new URL(REDIS)
+      other.pathname = "/2"
+      const moved = { ...DATA, FIXTURE_REDIS_URL: other.href }
+      const { code, stderr } = await worker(dir, ["up"], moved)
+      assert.equal(code, 1)
+      assert.match(stderr, /Run with the config and variables/)
+      assert.deepEqual(await status(dir), {
+        status: "running",
+        mode: "fakes",
+        kept: { development: id },
+      })
+      assert.equal(runtime(dir).pid, fakes.pid)
+      await images(dir)
+      await assertResumed(dir, id)
+    })
+
+    // As version 2.0.0 leaves it: no sets, and no mode in the state.
+    const asOlderVersion = (dir, patch = {}) => {
+      const { mode: _, ...older } = runtime(dir)
+      writeRuntime(dir, { ...older, ...patch })
+      rmSync(join(dir, ".worker", "sets.json"), { force: true })
+    }
+    const OLDER = { ...DATA, FIXTURE_NAME: "modes-older" }
+
+    for (const [what, patch, log] of [
+      ["was killed", {}, ""],
+      [
+        "could not drop its database",
+        { status: "stopped" },
+        "Could not drop resource db: Postgres at localhost:5432\n",
+      ],
+    ])
+      test(`down reports the data of an older supervisor that ${what}`, async () => {
+        const env = { ...OLDER, FIXTURE_NAME: `modes-older${log.length}` }
+        const { dir, id } = await developed(env)
+        const { pid } = runtime(dir)
+        process.kill(pid, "SIGKILL")
+        await waitFor(() => !isAlive(pid))
+        asOlderVersion(dir, patch)
+        writeFileSync(join(dir, ".worker", "supervisor.log"), log)
+        const { code, stderr } = await worker(dir, ["down"], env)
+        assert.equal(code, 1)
+        assert.match(stderr, /The next `worker up` .* collects it/)
+        assert.ok(await exists(id))
+        await ok(worker(dir, ["up"], env))
+        assert.equal(await exists(id), false)
+        await ok(worker(dir, ["down"], env))
+      })
+
+    test("down succeeds after an older supervisor dropped everything", async () => {
+      const dir = checkout()
+      await ok(worker(dir, ["up"], OLDER))
+      await ok(worker(dir, ["down"], OLDER))
+      asOlderVersion(dir)
+      await ok(worker(dir, ["down"], OLDER))
+    })
+
+    test("development data survives a switch while Postgres does not answer", async () => {
+      const { env, proxy } = await closablePostgres()
+      const { dir, id } = await developed(env)
+      proxy.close()
+      const { code, stderr } = await worker(dir, ["up", "--fakes"], env)
+      assert.equal(code, 1)
+      assert.match(stderr, /The development data .* is kept/)
+      const down = await worker(dir, ["down"], env)
+      assert.equal(down.code, 1, "what cannot be dropped stays on record")
+      assert.match(down.stderr, /stays on record/)
+      assert.equal(readSets(dir).development.id, id)
+    })
+
+    test("no owner record ever names a pid an older collector would act on", async () => {
+      const { dir, id } = await developed()
+      const owners = async () => {
+        const records = []
+        for (const options of [
+          { type: "postgres", url: POSTGRES },
+          { type: "redis", url: REDIS },
+        ])
+          records.push(...(await provider(options).list(NAME)))
+        return records.filter((record) => record.id === id)
+      }
+      const before = await owners()
+      assert.equal(before.length, 2)
+      for (const { owner } of before) {
+        assert.equal(owner.supervisor, runtime(dir).pid)
+        assert.equal("pid" in owner, false)
+      }
+      await ok(worker(dir, ["up", "--fakes"], DATA))
+      assert.deepEqual(await owners(), before, "a switch rewrites no record")
+    })
+
+    test("data of an env killed before any switch is collected", async () => {
+      const { dir, id } = await developed()
+      const { pid } = runtime(dir)
+      process.kill(pid, "SIGKILL")
+      await waitFor(() => !isAlive(pid))
+      await collectFromAnotherCheckout()
+      assert.equal(await exists(id), false)
+    })
+
+    test("a copy of a checkout that keeps no data starts an env of its own", async () => {
+      const { dir, id } = await developed()
+      const copy = checkout()
+      cpSync(join(dir, ".worker"), join(copy, ".worker"), { recursive: true })
+      await ok(worker(copy, ["up"], DATA))
+      assert.notEqual(runtime(copy).id, id)
+      await ok(worker(copy, ["down"], DATA))
+      assert.deepEqual(await read(id), WRITTEN)
+    })
+
+    test("a copied checkout cannot reach the data of the original", async () => {
+      const { dir, id } = await developed()
+      await ok(worker(dir, ["up", "--fakes"], DATA))
+      const copy = checkout()
+      cpSync(join(dir, ".worker"), join(copy, ".worker"), { recursive: true })
+      for (const args of [
+        ["up"],
+        ["up", "--fakes"],
+        ["up", "--fakes", "--fresh"],
+        ["down"],
+        ["down", "--keep"],
+        ["status", "--json"],
+      ]) {
+        const { code, stderr } = await worker(copy, args, DATA)
+        assert.equal(code, 1, args.join(" "))
+        assert.match(stderr, /names the data of .*, not of this checkout/)
+      }
+      assert.equal((await worker(dir, ["status"], DATA)).code, 0)
+      rmSync(join(copy, ".worker"), { recursive: true })
+      await ok(worker(copy, ["up"], DATA))
+      assert.notEqual(runtime(copy).id, id)
+      await assertResumed(dir, id)
+    })
+
+    test("data is removed without the variables that configured it, and not resumed", async () => {
+      const { dir, id } = await developed()
+      await ok(worker(dir, ["up", "--fakes"], DATA))
+      const fakes = runtime(dir).id
+      const { code, stderr } = await worker(dir, ["up"], MODES)
+      assert.equal(code, 1)
+      assert.match(
+        stderr,
+        /created with the resources cache \(redis at .*\), db \(postgres at .*\), and the config now has none/,
+      )
+      assert.deepEqual(await read(id), WRITTEN)
+      await ok(worker(dir, ["down"], MODES))
+      assert.equal(await exists(id), false)
+      assert.equal(await exists(fakes), false)
+      assert.deepEqual(readSets(dir), {})
+    })
+
+    describe("a caller puts the env back as it was", () => {
+      const useFakes = async (dir, outcome) => {
+        const { code } = await worker(dir, ["up", "--fakes"], {
+          ...DATA,
+          ...outcome,
+        })
+        assert.equal(code, outcome.FIXTURE_FAIL_SETUP ? 1 : 0)
+      }
+      for (const [how, outcome] of [
+        ["after fakes ran", {}],
+        ["after fakes failed", { FIXTURE_FAIL_SETUP: "1" }],
+      ]) {
+        test(`development was running, ${how}`, async () => {
+          const { dir, id } = await developed()
+          assert.deepEqual(await status(dir), {
+            status: "running",
+            mode: "development",
+            kept: {},
+          })
+          await useFakes(dir, outcome)
+          await ok(worker(dir, ["up"], DATA))
+          const after = await status(dir)
+          assert.equal(after.status, "running")
+          assert.equal(after.mode, "development")
+          assert.equal(runtime(dir).id, id)
+          assert.deepEqual(await read(id), WRITTEN)
+        })
+
+        test(`stopped with kept data, ${how}`, async () => {
+          const { dir, id } = await developed()
+          await ok(worker(dir, ["down", "--keep"], DATA))
+          const before = {
+            status: "stopped",
+            mode: undefined,
+            kept: { development: id },
+          }
+          assert.deepEqual(await status(dir), before)
+          await useFakes(dir, outcome)
+          const during = await status(dir)
+          assert.equal(during.kept.development, id)
+          await ok(worker(dir, ["down", "--keep"], DATA))
+          const after = await status(dir)
+          assert.equal(after.status, "stopped")
+          assert.equal(after.kept.development, id)
+          await assertResumed(dir, id)
+        })
+
+        test(`absent, ${how}`, async () => {
+          const dir = checkout()
+          const before = { status: "absent", mode: undefined, kept: {} }
+          assert.deepEqual(await status(dir), before)
+          await useFakes(dir, outcome)
+          const { id } = runtime(dir)
+          await ok(worker(dir, ["down"], DATA))
+          assert.deepEqual(await status(dir), before)
+          assert.equal(await exists(id), false)
+          assert.ok(!existsSync(join(dir, ".worker", "sets.json")))
+        })
+      }
+    })
+
+    test("down removes both sets when no supervisor runs", async () => {
+      const { dir, id } = await developed()
+      await ok(worker(dir, ["up", "--fakes"], DATA))
+      const fakes = runtime(dir)
+      process.kill(fakes.pid, "SIGTERM")
+      await waitFor(() => !isAlive(fakes.pid))
+      assert.ok(await exists(id))
+      await ok(worker(dir, ["down"], DATA))
+      assert.equal(await exists(id), false)
+      assert.equal(await exists(fakes.id), false)
+    })
+
+    test("down stops the services of a killed supervisor before it removes data", async () => {
+      const { dir, id } = await developed()
+      await ok(worker(dir, ["up", "--fakes"], DATA))
+      const fakes = runtime(dir)
+      const orphans = servicePids(dir)
+      process.kill(fakes.pid, "SIGKILL")
+      await waitFor(() => !isAlive(fakes.pid))
+      assert.ok(orphans.every(isAlive))
+      await ok(worker(dir, ["down"], DATA))
+      assert.ok(orphans.every((pid) => !isAlive(pid)))
+      assert.equal(await exists(id), false)
+      assert.equal(await exists(fakes.id), false)
+    })
+
+    test("the idle stop of the fakes removes their data only", async () => {
+      const { dir, id } = await developed()
+      await ok(
+        worker(dir, ["up", "--fakes"], {
+          ...DATA,
+          WORKER_ENV_IDLE_TIMEOUT_MS: "1500",
+        }),
+      )
+      const fakes = runtime(dir)
+      await waitFor(() => !isAlive(fakes.pid))
+      assert.equal(runtime(dir).stoppedBy, "idle")
+      assert.equal(await exists(fakes.id), false)
+      assert.deepEqual(await status(dir), {
+        status: "stopped",
+        mode: undefined,
+        kept: { development: id },
+      })
+      await assertResumed(dir, id)
+    })
+
+    test("held data of a deleted checkout is collected", async () => {
+      const { dir, id } = await developed()
+      await ok(worker(dir, ["up", "--fakes"], DATA))
+      const fakes = runtime(dir)
+      process.kill(fakes.pid, "SIGTERM")
+      await waitFor(() => !isAlive(fakes.pid))
+      rmSync(dir, { recursive: true })
+      await collectFromAnotherCheckout()
+      assert.equal(await exists(id), false)
+      assert.equal(await exists(fakes.id), false)
+    })
+  },
+)
+
+// Resources other than Postgres and Redis keep their data through a switch too.
+for (const [type, { skip, env, write, read }] of Object.entries({
+  mongo: {
+    skip: !MONGO && "set WORKER_ENV_TEST_MONGO to a Mongo container",
+    env: { FIXTURE_MONGO: MONGO },
+    write: (id) => mongosh(id, "db.notes.insertOne({ note: 'written' })"),
+    read: (id) => mongosh(id, "db.notes.findOne()?.note ?? 'none'"),
+  },
+  typesense: {
+    skip:
+      !(TYPESENSE && TYPESENSE_API_KEY) &&
+      "set WORKER_ENV_TEST_TYPESENSE_URL and WORKER_ENV_TEST_TYPESENSE_API_KEY",
+    env: {
+      FIXTURE_TYPESENSE_URL: TYPESENSE,
+      FIXTURE_TYPESENSE_API_KEY: TYPESENSE_API_KEY,
+    },
+    write: async (id) => {
+      await typesense("POST", "/collections", {
+        name: `${id}_notes`,
+        fields: [{ name: "note", type: "string" }],
+      })
+      await typesense("POST", `/collections/${id}_notes/documents`, {
+        id: "1",
+        note: "written",
+      })
+    },
+    read: async (id) =>
+      (await typesense("GET", `/collections/${id}_notes/documents/1`)).note ??
+      "none",
+  },
+}))
+  test(
+    `${type} data survives a switch to fakes and back`,
+    { skip },
+    async () => {
+      const dir = checkout()
+      const data = { ...MODES, FIXTURE_NAME: `modes-${type}`, ...env }
+      await ok(worker(dir, ["up"], data))
+      const { id } = runtime(dir)
+      await write(id)
+      assert.equal(await read(id), "written")
+      await ok(worker(dir, ["up", "--fakes"], data))
+      const fakes = runtime(dir).id
+      assert.equal(await read(fakes), "none")
+      await write(fakes)
+      await ok(worker(dir, ["up"], data))
+      assert.equal(runtime(dir).id, id)
+      assert.equal(await read(id), "written")
+      await ok(worker(dir, ["up", "--fakes", "--fresh"], data))
+      assert.equal(await read(fakes), "none")
+      assert.equal(await read(id), "written")
+      await ok(worker(dir, ["down"], data))
+      assert.equal(await read(id), "none")
+    },
+  )
+
+function mongosh(database, script) {
+  const {
+    ok: done,
+    stdout,
+    stderr,
+  } = capture("docker", [
+    "exec",
+    MONGO,
+    "mongosh",
+    "--quiet",
+    database,
+    "--eval",
+    script,
+  ])
+  assert.ok(done, stderr)
+  return stdout
+}
+
+async function typesense(method, path, body) {
+  const response = await fetch(`${TYPESENSE}${path}`, {
+    method,
+    headers: { "x-typesense-api-key": TYPESENSE_API_KEY },
+    body: body && JSON.stringify(body),
+  })
+  return response.json()
+}

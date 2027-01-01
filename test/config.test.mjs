@@ -2,8 +2,10 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
   ConfigError,
+  fakeEnv,
   idleTimeoutMs,
   interpolate,
+  paidServiceStates,
   validateConfig,
 } from "../src/config.mjs"
 
@@ -124,6 +126,31 @@ for (const [label, change, message] of [
     /setup uses unknown variable/,
   ],
   [
+    "a paid service without its key",
+    (c) => (c.paidServices = { ai: { fake: {} } }),
+    /paidServices\.ai\.key must be the name of an environment variable/,
+  ],
+  [
+    "a paid service without its fake",
+    (c) => (c.paidServices = { ai: { key: "AI_KEY" } }),
+    /paidServices\.ai\.fake must map names to strings/,
+  ],
+  [
+    "a fake served only with fakes, which a missing key also needs",
+    (c) => {
+      c.services.api.fakesOnly = true
+      c.paidServices = { ai: { key: "AI_KEY", fake: { AI: "${api.url}" } } }
+    },
+    /paidServices\.ai\.fake uses unknown variable \$\{api\.url\}/,
+  ],
+  [
+    "only services for fakes",
+    (c) => {
+      for (const service of Object.values(c.services)) service.fakesOnly = true
+    },
+    /at least one service without fakesOnly/,
+  ],
+  [
     "a relative health path",
     (c) => (c.services.api.health = "health"),
     /health must be a path/,
@@ -165,7 +192,7 @@ test("interpolates values", () => {
   assert.equal(interpolate("${a}-${b.c}", { a: "1", "b.c": "2" }), "1-2")
 })
 
-test("a stack defaults its project to the name and its ref to origin/main", () => {
+test("a stack defaults its project to the name and leaves its ref unset", () => {
   const config = validateConfig({
     ...valid(),
     stack: { compose: "docker-compose.yml" },
@@ -173,7 +200,7 @@ test("a stack defaults its project to the name and its ref to origin/main", () =
   assert.deepEqual(config.stack, {
     compose: "docker-compose.yml",
     project: "my-app",
-    ref: "origin/main",
+    ref: undefined,
   })
   assert.equal(validateConfig(valid()).stack, undefined)
 })
@@ -223,4 +250,25 @@ test("a Redis resource needs a redis:// URL", () => {
       }),
     /resources\.cache\.url must be a redis:\/\/ URL/,
   )
+})
+
+test("paid services that share a key are faked together", () => {
+  const config = validateConfig({
+    ...valid(),
+    paidServices: {
+      images: { key: "AI_KEY", fake: { IMAGES: "fake" } },
+      text: { key: "AI_KEY", fake: { AI_KEY: "dummy", TEXT: "${api.url}" } },
+      mail: { key: "MAIL_KEY", fake: {} },
+    },
+  })
+  const states = paidServiceStates(config, "development", { MAIL_KEY: "k" })
+  assert.deepEqual(
+    Object.values(states).map(({ state }) => state),
+    ["fake", "fake", "real"],
+  )
+  assert.deepEqual(fakeEnv(config, states), {
+    AI_KEY: "dummy",
+    IMAGES: "fake",
+    TEXT: "${api.url}",
+  })
 })

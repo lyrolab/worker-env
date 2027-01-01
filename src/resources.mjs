@@ -54,9 +54,9 @@ function databaseUrl(base, database) {
 
 const quoteLiteral = (text) => `'${text.replaceAll("'", "''")}'`
 
-const where = (url) => {
+const where = (url, defaultPort = "") => {
   const { hostname, port } = new URL(url)
-  return `${hostname}:${port}`
+  return `${hostname}:${port || defaultPort}`
 }
 
 async function query(url, sql) {
@@ -83,6 +83,7 @@ function postgres({ url }) {
     new URL(url).pathname.length > 1 ? url : databaseUrl(url, "postgres")
   const sql = (text) => query(admin, text)
   const provider = {
+    address: where(url, "5432"),
     async check(label) {
       try {
         await sql("SELECT 1")
@@ -122,6 +123,7 @@ function mongo({ container, url }) {
   const mongosh = (database, script) =>
     dockerExec(container, ["mongosh", "--quiet", database, "--eval", script])
   const provider = {
+    address: `${where(url, "27017")} in ${container}`,
     check: (label) => assertContainer(container, label),
     values: (id) => ({ database: id, url: databaseUrl(url, id) }),
     // Mongo creates a database on its first write, the owner record.
@@ -164,6 +166,7 @@ function redis({ url }) {
     }
   }
   const provider = {
+    address: `${where(url, "6379")}/${new URL(url).pathname.slice(1) || "0"}`,
     check: (label) => connected(label, (send) => send(["PING"])),
     values: (id) => ({ prefix: id, url }),
     create: (id, owner) => provider.recordOwner(id, owner),
@@ -240,6 +243,7 @@ function typesense({ url, apiKey }) {
     aliases: (await api("GET", "/aliases")).aliases.map(({ name }) => name),
   })
   const provider = {
+    address: `${new URL(base).host}${new URL(base).pathname}`,
     async check(label) {
       try {
         await api("GET", "/health")
@@ -298,6 +302,9 @@ function typesense({ url, apiKey }) {
 
 // `keys` maps each option to its default; `undefined` marks it required.
 // `values` are the names a resource exposes as `${<resource>.<value>}`.
+// `volatile` data may be lost when its server restarts.
+// A provider's `address` tells one place for data from another, without
+// credentials.
 export const RESOURCE_TYPES = {
   postgres: {
     keys: { url: undefined },
@@ -312,6 +319,7 @@ export const RESOURCE_TYPES = {
   redis: {
     keys: { url: undefined },
     values: ["prefix", "url"],
+    volatile: true,
     create: redis,
   },
   typesense: {

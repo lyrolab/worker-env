@@ -240,3 +240,22 @@ test("an unreachable Typesense is named", async () => {
     /resources\.search: Typesense at http:\/\/127\.0\.0\.1:9 is unreachable/,
   )
 })
+
+test("an address tells places for data apart, without credentials", () => {
+  const redis = (url) => provider({ type: "redis", url }).address
+  assert.equal(redis("redis://u:secret@h"), "h:6379/0")
+  assert.equal(redis("redis://h:6379/0"), "h:6379/0")
+  assert.equal(redis("redis://h/1"), "h:6379/1")
+  const postgres = (url) => provider({ type: "postgres", url }).address
+  assert.equal(postgres("postgres://u:secret@h/admin"), "h:5432")
+  assert.equal(
+    provider({ type: "mongo", container: "c", url: "mongodb://u:secret@h" })
+      .address,
+    "h:27017 in c",
+  )
+  assert.equal(
+    provider({ type: "typesense", url: "http://u:secret@h:8108/", apiKey: "k" })
+      .address,
+    "h:8108/",
+  )
+})

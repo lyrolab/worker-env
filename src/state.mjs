@@ -1,12 +1,16 @@
 import { randomBytes } from "node:crypto"
 import {
+  chmodSync,
+  closeSync,
   existsSync,
+  fchmodSync,
   mkdirSync,
-  statSync,
+  openSync,
   readFileSync,
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs"
 import { join } from "node:path"
@@ -14,6 +18,8 @@ import { commandLine, isAlive } from "./process.mjs"
 
 export const SUPERVISOR_SCRIPT = "supervisor.mjs"
 export const LOCK_HELD_EXIT_CODE = 3
+// What may follow the root, so that `/app` is not taken for `/app-2`.
+const SUPERVISOR_ARGS = /^( (development|fakes|remove)( fresh)?)?$/
 
 export const newEnvId = (name) =>
   `${name}_worker_${randomBytes(6).toString("hex")}`
@@ -23,6 +29,7 @@ export function stateDir(root) {
   mkdirSync(dir, { recursive: true })
   if (realpathSync(dir) !== dir)
     throw new Error(`${dir} must be a real directory of this checkout`)
+  protectState(root)
   const ignore = join(dir, ".gitignore")
   if (!existsSync(ignore)) writeFileSync(ignore, "*\n")
   return dir
@@ -36,16 +43,53 @@ function readJson(file) {
   }
 }
 
+// Both hold the URLs of resources, credentials included.
+const PRIVATE = 0o600
 const runtimeFile = (root) => join(root, ".worker", "runtime.json")
+export const setsFile = (root) => join(root, ".worker", "sets.json")
+
+// Versions that left these files readable by all may have run here before, or
+// still run. Another user's files are theirs to correct.
+export function protectState(root) {
+  for (const file of [runtimeFile(root), setsFile(root)])
+    for (const path of [file, `${file}.tmp`])
+      try {
+        chmodSync(path, PRIVATE)
+      } catch (error) {
+        if (!["ENOENT", "ENOTDIR", "EPERM"].includes(error.code)) throw error
+      }
+}
 
 export const readRuntime = (root) => readJson(runtimeFile(root))
 
-// `up` and `status` poll this file, so it is replaced atomically, never seen half written.
-export function writeRuntime(root, runtime) {
-  const file = runtimeFile(root)
-  writeFileSync(`${file}.tmp`, `${JSON.stringify(runtime, null, 2)}\n`)
+// Other processes read these files at any time, so they are replaced atomically,
+// never seen half written. The mode is set apart too, since a temporary file
+// left by a crash keeps its own.
+export function writeJson(file, value) {
+  const fd = openSync(`${file}.tmp`, "w", PRIVATE)
+  try {
+    fchmodSync(fd, PRIVATE)
+    writeFileSync(fd, `${JSON.stringify(value, null, 2)}\n`)
+  } finally {
+    closeSync(fd)
+  }
   renameSync(`${file}.tmp`, file)
 }
+
+export const writeRuntime = (root, runtime) =>
+  writeJson(runtimeFile(root), runtime)
+
+// Names the supervisor asked to stop and keep its data. It is written before
+// the signal, so another command sees the request whatever happens to this one.
+const handOverFile = (root) => join(root, ".worker", "hand-over.json")
+
+export const handOverRequest = (root) => readJson(handOverFile(root))?.pid
+
+export const requestHandOver = (root, pid) =>
+  writeJson(handOverFile(root), { pid })
+
+export const withdrawHandOver = (root) =>
+  rmSync(handOverFile(root), { force: true })
 
 const lockDir = (root) => join(root, ".worker", "dev.lock")
 
@@ -68,7 +112,8 @@ export function isSupervisor(pid, root) {
   if (!isAlive(pid)) return false
   const command = commandLine(pid)
   if (command === "") return ofAnotherUser(pid)
-  return command.includes(SUPERVISOR_SCRIPT) && command.includes(root)
+  const [, args] = command.split(`${SUPERVISOR_SCRIPT} ${root}`)
+  return args !== undefined && SUPERVISOR_ARGS.test(args)
 }
 
 // Between mkdir and writing the owner file the lock has no owner yet; a fresh

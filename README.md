@@ -9,29 +9,35 @@ One runtime dependency, the `pg` Postgres driver. Requires Node 22 or later on m
 ```sh
 npm install --save-dev @lyrolab/worker-env
 npx worker up       # install, start the env in the background, print its URLs
+npx worker up --fakes   # the same with every paid service fake, on data of its own
 npx worker status   # print the env of this checkout (--json for the runtime record)
-npx worker down     # stop the env and wait for teardown
+npx worker down     # stop the env, wait for teardown and remove its data
+npx worker down --keep   # stop the env; the next up resumes its data
 npx worker verify -- pnpm test   # run a heavy command once a host-wide slot is free
 ```
 
 The commands find `worker.config.mjs` in the current directory or its nearest parent; that directory is the checkout.
 
-- `worker up` runs the `install` steps, starts a detached supervisor, waits until every service answers its health path, prints the URLs and exits 0. When the checkout already has a live env, it prints that env and exits 0 without installing. A failed install, setup step or service start exits 1 with the error and leaves nothing running.
+- `worker up` runs the `install` steps, starts a detached supervisor, waits until every service answers its health path, prints the URLs and exits 0. When the checkout already has a live env in the same [mode](#real-or-fake-services), it prints that env and exits 0 without installing. A failed install, setup step or service start exits 1 with the error and leaves no service running. It removes the data it created, and leaves [kept data](#kept-data) in place.
 - `worker up` first starts the [shared stack](#shared-stack) when the config declares one, then [collects](#idle-stop-and-collection) envs whose supervisor died.
-- `worker status` exits 0 when the env runs, 1 otherwise. It shows the time left before the env stops for idleness; `--json` adds it as `idleStopInMs` (`null` while connections are open).
-- `worker down` stops the env and exits 0, also when none runs.
+- `worker status` exits 0 when the env runs, 1 otherwise. It shows the time left before the env stops for idleness; `--json` adds it as `idleStopInMs` (`null` while connections are open). It also shows [kept data](#kept-data) (`kept`) and data that could not be removed (`leftover`), as ids by mode.
+- `worker up --fakes` starts the env with fakes, or switches a live one to them; `worker up` switches it back. `--fakes --fresh` empties the data of the fakes first.
+- `worker down` stops the env, removes the data of both modes and exits 0, also when none runs. It also stops services that a killed supervisor left running. It exits 1 when some data could not be removed, which then stays on record for the next `worker down`. It also exits 1 when an env started by version 2 or older may have left data, which the next `worker up` collects.
+- `worker down --keep` stops the env and keeps its data.
 
 Each checkout runs at most one env; separate checkouts (clones or worktrees) run side by side.
 
 ## How an env runs
 
-- The env id is `<name>_worker_<12 hex>`, new on every start.
+- The env id is `<name>_worker_<12 hex>`, new on every start except when it resumes [kept data](#kept-data).
 - The supervisor creates the configured [resources](#resources) on shared containers, then runs the `setup` steps, then starts the services. Teardown stops the services, then drops the resources.
 - Every service gets an OS-assigned port on `127.0.0.1` and runs in a process group of its own. Any service exit, failed setup step, health timeout, `worker down` or [idle stop](#idle-stop-and-collection) stops every group.
-- The service port the browser and agents use belongs to the supervisor, which relays every TCP connection, WebSockets included, to a private port the service listens on (`${port}`).
+- The service port the browser and agents use belongs to the supervisor, which relays every TCP connection, WebSockets included, to a private port the service listens on (`${port}`). Private ports are between 20000 and 23999, below those systems hand out to any program, and a pair of them is reserved for each service, so envs that start together never take each other's.
 - A service with `browser: true` gets the origin `http://<host>:<port>`, where the host is the env id with `-` in place of `_`, then `.<name>.localhost` (`${host}`). Browsers resolve `*.localhost` to loopback and treat it as a secure context, so cookies and storage never mix with another env. Other services' origin is their loopback URL.
 - State lives in `.worker/` at the checkout root, which ignores itself in git:
-  - `runtime.json`: id, supervisor pid, status (`starting`, `running`, `stopping`, `stopped`, `failed`), the error that stopped the env, `stoppedBy: "idle"` after an idle stop, the idle timeout and `idleSince` (when the last connection closed, `null` while one is open), and each service's port, private port, URL, origin, pid and log.
+  - `runtime.json`: id, supervisor pid, `mode` (`development` or `fakes`), status (`starting`, `running`, `stopping`, `stopped`, `failed`), the error that stopped the env, `stoppedBy: "idle"` after an idle stop, `paidServices` (each one's `key` variable and `state`, `real` or `fake`, when the config names some), the idle timeout and `idleSince` (when the last connection closed, `null` while one is open), and each service's port, private port, URL, origin, pid and log.
+  - `sets.json`: the data of each mode, from its creation until all of it is removed: id, ports, resources with their URLs and keys, and whether it is [kept](#kept-data); also the checkout it belongs to. Like `runtime.json`, it holds credentials, so only its owner can read it.
+  - `hand-over.json`: the supervisor last asked to stop and keep its data.
   - `<service>.log`, `install.log`, `setup.log`, `supervisor.log`.
   - `dev.lock`: held by the live supervisor.
 
@@ -90,6 +96,7 @@ export default {
 | `install`        | step[]           | Run by `worker up` before starting, from the checkout root, logged to `.worker/install.log`. Skipped when the env already runs.       |
 | `resources`      | object           | Resource name (lowercase letters, digits, `-`, distinct from service names) to [resource](#resources).                                |
 | `stack`          | object           | The compose file of the [shared stack](#shared-stack).                                                                                |
+| `paidServices`   | object           | Paid service name (lowercase letters, digits, `-`) to its key and its [fake](#real-or-fake-services).                                 |
 | `setup`          | step[]           | Run by the supervisor in order once ports are assigned, before services start, logged to `.worker/setup.log`.                         |
 | `services`       | object, required | Service name (lowercase letters, digits, `-`) to service. Services start together.                                                    |
 | `startTimeoutMs` | integer          | Time every service has to answer its health path. Default `180000`.                                                                   |
@@ -104,12 +111,13 @@ A step is either a string, run through `sh -c`, or an object:
 | `cwd`     | string           | Directory relative to the checkout root. Default `.`. |
 | `env`     | object           | Variables added to the inherited environment.         |
 
-A service is a step object with two more keys:
+A service is a step object with three more keys:
 
-| Key       | Type    | Description                                                         |
-| --------- | ------- | ------------------------------------------------------------------- |
-| `health`  | string  | Path that answers below 500 once the service is ready. Default `/`. |
-| `browser` | boolean | Gives the service a `*.localhost` origin. Default `false`.          |
+| Key         | Type    | Description                                                                                   |
+| ----------- | ------- | --------------------------------------------------------------------------------------------- |
+| `health`    | string  | Path that answers below 500 once the service is ready. Default `/`.                           |
+| `browser`   | boolean | Gives the service a `*.localhost` origin. Default `false`.                                    |
+| `fakesOnly` | boolean | Starts the service only with `--fakes`. Its variables resolve in both modes. Default `false`. |
 
 A service must listen on `127.0.0.1` at `${port}`, its private port; `${<service>.port}` is the supervisor's port in front of it. Start servers through their binary (`node_modules/.bin/vite`) rather than a package-manager script: pnpm runs scripts in a process group of its own, which teardown cannot reach.
 
@@ -136,7 +144,7 @@ An unknown variable fails validation. Shell variables in string steps use the `$
 
 Each resource is a database or prefix of the env on a server every env of the host shares. The supervisor creates it before `setup` and drops it on teardown. A server that does not answer fails `worker up` with a message naming the resource; declare a [`stack`](#shared-stack) so `worker up` starts it. Postgres, Redis and Typesense are reached over the network, so the server may run in any Docker daemon, including another user's rootless one. Creation and teardown refuse any name outside the env id pattern, so databases and keys nobody created through worker-env stay untouched.
 
-The owner of each resource is recorded as `{ host, pid, root, groups }`: host name, supervisor pid, checkout root and service process groups.
+The owner of each resource is recorded as `{ host, supervisor, root, groups }`: host name, supervisor pid, checkout root and service process groups.
 
 | `type`      | Keys                                     | Created on the shared server                                                                             | Owner record                    | Values            |
 | ----------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------- | ----------------- |
@@ -151,17 +159,81 @@ The owner of each resource is recorded as `{ host, pid, root, groups }`: host na
 - `url` of `typesense` is the API base URL, also used to check that Typesense answers before creating anything.
 - `${<resource>.database}` is the env id; `${<resource>.prefix}` is `<id>` for Redis and `<id>_` for Typesense. Every key, queue and collection the app writes must start with its prefix, or it leaks across envs and survives teardown.
 
+### Real or fake services
+
+`paidServices` names each service that costs money, the variable that holds its key, and the values that replace it with a fake:
+
+```js
+paidServices: {
+  images: {
+    key: "IMAGES_API_KEY",
+    fake: { IMAGES_API_KEY: "dummy", IMAGES_URL: "${fake-images.url}" },
+  },
+},
+```
+
+| Command             | Mode          | Paid services                                                     | Data                 |
+| ------------------- | ------------- | ----------------------------------------------------------------- | -------------------- |
+| `worker up`         | `development` | real when the environment holds a non-blank `key`, fake otherwise | the development data |
+| `worker up --fakes` | `fakes`       | all fake                                                          | data of its own      |
+
+`worker up` and `worker status` print one line per paid service: `real` or `fake`, and why.
+
+- `fake` values are added to every setup step and service, over their own `env`. They accept the variables of `setup`, except those of a `fakesOnly` service: a missing key also needs the fake in development.
+- The `key` variable of a fake service is empty unless `fake` gives it a value, so an app that reads its own `.env` file does not find a real key there. A service that refuses to boot without a key needs a dummy one in `fake`.
+- Only the environment counts. When the key lives in a file, load it at the top of `worker.config.mjs` with `process.loadEnvFile(path)`; a real service then inherits it like any other variable.
+- With `--fakes`, every `key` variable is emptied before the config loads, so install steps, compose, the supervisor, and variables the config copies from it never hold the key. To learn the names, the config first loads in a process of its own, with the real keys and its output discarded. `worker up` and the supervisor load it again, so `worker.config.mjs` must not write a key to disk or send it anywhere. A config that gives a `key` variable a value by itself is refused. A copy of the key that the caller exports under an undeclared name is not hidden.
+- `--fakes` works without `paidServices` too: the env then runs on the data of the fakes, with its `fakesOnly` services.
+
+#### Switching
+
+A switch stops the services and starts them again on the other mode's data: another env id, hence other databases, key prefixes, ports and browser origins. Both modes' data stays in place. A command that finds a switch in progress waits for it, then starts the mode it was asked for. When the supervisor cannot record the data to keep, `worker up` exits 1 and the env keeps running as it was.
+
+#### Kept data
+
+The data of an env is kept from its first switch or `worker down --keep` on. Until then, any stop removes it.
+
+| Event                                                                   | Kept data                                                                                                    |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| Switch, `worker down --keep`                                            | both modes stay                                                                                              |
+| Crash, signal, killed supervisor, reboot                                | both modes stay, as the services left them                                                                   |
+| Failed start                                                            | both modes stay; data the failed start created is removed                                                    |
+| [Idle stop](#idle-stop-and-collection)                                  | the mode that was running is removed, the other stays                                                        |
+| `worker up --fakes --fresh`                                             | the fakes are removed, development stays                                                                     |
+| `worker down`                                                           | both modes are removed                                                                                       |
+| The checkout is moved or deleted, or its `.worker/sets.json` is deleted | both modes are removed by the next `worker up` on this host of a checkout with the same resources and `name` |
+
+Kept data that no env runs on has no time limit: it stays until `--fresh`, `worker down` or the deletion of the checkout removes it, or until its mode runs again and then goes idle. What a server loses on its own is not kept: Redis keys do not survive a restart of a Redis without persistence.
+
+- A mode resumes with its id, ports and origins. When something else took a port meanwhile, the service gets another one, so its origin changes; `.worker/supervisor.log` says so, and data that holds the old origin needs `worker down` or `--fresh`.
+- `setup` runs once, when the data is created. After a change to migrations or seeds, use `worker up --fakes --fresh` for the fakes, and run the step by hand or start over with `worker down` for the development data.
+- A mode resumes only with the resources it was created with: same names, types, addresses and Redis database. Otherwise `worker up` exits 1 and changes nothing: run it with the config and variables the data was created with, or start over with `worker down`. A changed password does not prevent it. Removal uses the recorded resources, whatever the config or its variables say by then.
+- Data that could not be removed, because its server did not answer, is never resumed. `worker down` and the next `worker up` of that mode try again, and exit 1 while it cannot be removed.
+- Kept data belongs to the real path of its checkout. In a copy that includes `.worker`, every command but `verify` and `init` refuses it until the copy's `.worker/sets.json` is deleted.
+- Moving a checkout makes its kept data unusable, and another checkout may collect it. To use it again, move the checkout back before any other checkout of the project runs `worker up`. To take it to the new path, export it with the tools of each server before the move, and import it into the env started there.
+
+`worker status --json` tells a caller how to put the env back after using the fakes:
+
+| Before `worker up --fakes`                    | To restore it        |
+| --------------------------------------------- | -------------------- |
+| `status: "running"`, `mode: "development"`    | `worker up`          |
+| `status: "running"`, `mode: "fakes"`          | `worker up --fakes`  |
+| `status: "stopped"`, ids by mode under `kept` | `worker down --keep` |
+| `status: "absent"`, `kept: {}`                | `worker down`        |
+
+While an env starts or stops, `status` is `starting` or `stopping`: read it again once it settles.
+
 ### Shared stack
 
 ```js
 stack: { compose: "docker-compose.yml", project: "my-app", ref: "origin/main" }
 ```
 
-| Key       | Default       | Description                                                                                                |
-| --------- | ------------- | ---------------------------------------------------------------------------------------------------------- |
-| `compose` | required      | Path of the compose file, relative to the checkout.                                                        |
-| `project` | config `name` | Compose project name (lowercase letters, digits, `-`, `_`). Containers and volumes belong to this project. |
-| `ref`     | `origin/main` | Git ref that defines the stack. A ref under a remote is fetched first; a failed fetch uses the local copy. |
+| Key       | Default                              | Description                                                                                                |
+| --------- | ------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| `compose` | required                             | Path of the compose file, relative to the checkout.                                                        |
+| `project` | config `name`                        | Compose project name (lowercase letters, digits, `-`, `_`). Containers and volumes belong to this project. |
+| `ref`     | `origin/main`, or the checkout in CI | Git ref that defines the stack. A ref under a remote is fetched first; a failed fetch uses the local copy. |
 
 The stack belongs to no checkout. `worker up` keeps a clone of the remote that `ref` names in `<cache>/worker-env/stacks/<project>` (the cache directory of [`worker verify`](#heavy-command-slots)), checked out at `ref`, and runs compose there, so bind mounts never point into a worker checkout and a branch's compose edits reach the stack only once merged. The clone holds committed files only: a bind mount of an ignored file or build output finds nothing there. It is never deleted, since running containers may bind-mount its files; a directory there that is not a clone of its own of the same repository (a linked worktree, another remote) fails `worker up`.
 
@@ -174,15 +246,17 @@ Under a lock per user (`<project>.lock` beside it, a kernel lock that dies with 
 
 On a host where each user runs a rootless Docker daemon, a service's data lives in the daemon that runs it. On Linux, `worker up` reads which user listens on each served port from `/proc/net/tcp` and records it in `/var/tmp/worker-env/stacks/<project>/<uid>.json` (`WORKER_ENV_STACK_OWNERS_DIR` moves the `stacks` directory), a file of the caller's own in a directory every user of the host shares; the latest observation of a service wins. A record that cannot be written is reported. When a service is down, last ran in another user's daemon, and the caller's daemon has no container for it, `worker up` fails and names that user, rather than start an empty copy that would take the port. `WORKER_ENV_STACK_TAKEOVER=1` starts the copy anyway.
 
+When the `CI` variable is set (and not `0` or `false`) and the config names no `ref`, `worker up` runs compose from the checkout itself: nothing is fetched or cloned.
+
 worker-env never stops or removes stack containers, and never removes volumes.
 
 ## Idle stop and collection
 
-The supervisor counts the connections open on every service port. Once none has been open for `idleTimeoutMs`, it stops the env and drops its resources, as `worker down` does. An open browser tab keeps the env alive through its HMR WebSocket until the tab closes, and so does a service that keeps a connection open to another service's URL. `WORKER_ENV_IDLE_TIMEOUT_MS` overrides the timeout for the supervisor `worker up` starts.
+The supervisor counts the connections open on every service port. Once none has been open for `idleTimeoutMs`, it stops the env and drops the resources of the mode that runs. [Kept data](#kept-data) of the other mode stays. An open browser tab keeps the env alive through its HMR WebSocket until the tab closes, and so does a service that keeps a connection open to another service's URL. `WORKER_ENV_IDLE_TIMEOUT_MS` overrides the timeout for the supervisor `worker up` starts.
 
 Every `worker up` first collects envs whose supervisor died without tearing down (`kill -9`, reboot, deleted checkout), for the configured resources and the config `name`:
 
-- An env id is collected when every owner recorded on its resources names this host and a supervisor that no longer runs. Envs of live supervisors and of other hosts stay, and so does a resource without a readable owner record, whose supervisor may still be starting.
+- An env id is collected when every owner recorded on its resources names this host and a supervisor that no longer runs. Envs of live supervisors and of other hosts stay, as does [kept data](#kept-data) that its checkout still names or whose `.worker/sets.json` cannot be read, as in the checkout of another user, and so does a resource without a readable owner record, whose supervisor may still be starting.
 - The recorded process groups are stopped first, each only while its leader still runs from inside the recorded checkout. Services of this checkout's last env are stopped the same way when its supervisor is gone.
 - Its resources are then dropped from every configured resource, under the same id pattern check as teardown, so databases and keys nobody created through worker-env are never touched.
 
@@ -215,7 +289,7 @@ npx worker init           # write .claude/rules/worker-env.md
 npx worker init --check   # exit 1 when that file differs from the installed version
 ```
 
-`worker init` writes the agent rules shipped with the installed version to `.claude/rules/worker-env.md` at the checkout root, replacing the whole file; running it again changes nothing. The rules tell agents to prove changes with tests and typecheck first, start an env only to see the UI, QA a flow end to end or reproduce runtime-only behavior, run and repair their env themselves, fix shared containers for everyone without ever stopping or removing them, and run a branch's own infrastructure in a compose project of their own until it merges. Commit the file and run `worker init --check` in CI so it follows package upgrades. Edits to the file fail the check; put project-specific rules elsewhere.
+`worker init` writes the agent rules shipped with the installed version to `.claude/rules/worker-env.md` at the checkout root, replacing the whole file; running it again changes nothing. The rules tell agents to prove changes with tests and typecheck first, try them with real paid services and run automated journeys with fakes, start an env only to see the UI, QA a flow end to end or reproduce runtime-only behavior, run and repair their env themselves, fix shared containers for everyone without ever stopping or removing them, and run a branch's own infrastructure in a compose project of their own until it merges. Commit the file and run `worker init --check` in CI so it follows package upgrades. Edits to the file fail the check; put project-specific rules elsewhere.
 
 Claude Code loads `.claude/rules/` on its own. Add one line to the agent instructions every agent reads (`AGENTS.md`, or `CLAUDE.md` where no `AGENTS.md` exists):
 
@@ -261,6 +335,6 @@ WORKER_ENV_TEST_REDIS_URL=redis://localhost:6379 WORKER_ENV_TEST_TYPESENSE_URL=h
 WORKER_ENV_TEST_TYPESENSE_API_KEY=test-key npm test
 ```
 
-`WORKER_ENV_TEST_COMPOSE=1` also runs the shared stack test, which starts and removes a `busybox` compose project of its own.
+`WORKER_ENV_TEST_COMPOSE=1` also runs the shared stack tests and starts the fixture app as CI does, from a checkout whose remote cannot be cloned. They start and remove compose projects of their own.
 
 Releases are published to npm by semantic-release from conventional commits on `main`.

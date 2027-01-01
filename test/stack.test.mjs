@@ -17,7 +17,7 @@ import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { after, beforeEach, describe, test } from "node:test"
-import { capture, freePort } from "../src/process.mjs"
+import { capture, freePort, heldPort } from "../src/process.mjs"
 import {
   driftedServices,
   elsewhere,
@@ -176,6 +176,24 @@ describe("syncStack", () => {
     )
     assert.notEqual(remoteKey("https://github.com/lyrolab/other"), key)
   })
+})
+
+test("an explicit ref defines the stack in CI too", async () => {
+  const { origin, clone } = repos()
+  git(origin, "checkout", "-q", "-b", "release")
+  const released = commit(origin, { "compose.yml": "released\n" })
+  const env = { CI: "true", XDG_CACHE_HOME: tempDir() }
+  // "released" is no compose file: nothing starts, with or without Docker.
+  const start = (stack) =>
+    ensureStack({ root: clone, stack, env, log: () => {} }).catch(() => {})
+  await start({
+    compose: "compose.yml",
+    project: "named",
+    ref: "origin/release",
+  })
+  assert.equal(git(stackDir("named", env), "rev-parse", "HEAD"), released)
+  await start({ compose: "compose.yml", project: "unnamed" })
+  assert.ok(!existsSync(stackDir("unnamed", env)), "the checkout is used")
 })
 
 describe("withStackLock", () => {
@@ -652,9 +670,7 @@ describe(
     })
 
     test("leaves a service alone when something else serves its ports", async () => {
-      const server = createServer().listen(0, "127.0.0.1")
-      await once(server, "listening")
-      const { port } = server.address()
+      const { port, release } = await heldPort()
       try {
         const { origin, clone } = repos()
         commit(origin, {
@@ -683,11 +699,10 @@ describe(
           "",
           "no container created",
         )
-        server.close()
-        await once(server, "close")
+        await release()
         assert.deepEqual(await servicesDown(dir, stack), ["web"])
       } finally {
-        server.close()
+        await release()
       }
     })
   },

@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto"
 import { createServer } from "node:http"
 
-const { PORT, SELF_ORIGIN, API_URL, FAIL } = process.env
+const { PORT, SELF_ORIGIN, API_URL, FAIL, IMAGES_URL, FIXTURE_IMAGES_KEY } =
+  process.env
 
+if (process.env.DUMP_ENV) console.log(process.env)
 if (FAIL === "start") process.exit(1)
 if (FAIL === "later") setTimeout(() => process.exit(1), 3_000)
 
@@ -18,6 +20,7 @@ const probe = async (url) => {
 const routes = {
   "/": async () => ({ app: "fixture", pid: process.pid }),
   "/health": async () => ({ ok: true }),
+  "/images": async () => ({ url: IMAGES_URL, key: FIXTURE_IMAGES_KEY }),
   "/self": async () => probe(`${SELF_ORIGIN}/health`),
   "/api": async () => probe(`${API_URL}/health`),
 }

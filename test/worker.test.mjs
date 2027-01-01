@@ -1,70 +1,32 @@
 import assert from "node:assert/strict"
-import { spawn } from "node:child_process"
-import {
-  cpSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-} from "node:fs"
-import { hostname, tmpdir } from "node:os"
+import { randomInt } from "node:crypto"
+import { once } from "node:events"
+import { readFileSync, writeFileSync } from "node:fs"
+import { connect, createServer } from "node:net"
+import { hostname } from "node:os"
 import { join } from "node:path"
 import { after, describe, test } from "node:test"
-import { fileURLToPath } from "node:url"
-import { isAlive, sleep } from "../src/process.mjs"
+import { heldPort, isAlive, sleep } from "../src/process.mjs"
 import pg from "pg"
 import { redisCommand, scanKeys } from "../src/redis.mjs"
 import { provider } from "../src/resources.mjs"
+import {
+  checkout,
+  removeCheckouts,
+  runtime,
+  servicePids,
+  waitFor,
+  worker,
+} from "../support/checkouts.mjs"
 
-const bin = fileURLToPath(new URL("../bin/worker.mjs", import.meta.url))
-const fixture = fileURLToPath(new URL("../fixture", import.meta.url))
 const ORIGIN = /http:\/\/my-app-worker-([0-9a-f]{12})\.my-app\.localhost:\d+/
 const envId = (hex) => `my-app_worker_${hex}`
 
-const checkouts = []
 const {
   WORKER_ENV_TEST_POSTGRES_URL: POSTGRES,
   WORKER_ENV_TEST_REDIS_URL: REDIS,
 } = process.env
 const IDLE = { WORKER_ENV_IDLE_TIMEOUT_MS: "1500" }
-
-function checkout() {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "worker-env-test-")))
-  cpSync(fixture, dir, {
-    recursive: true,
-    filter: (path) => !path.includes(".worker"),
-  })
-  checkouts.push(dir)
-  return dir
-}
-
-function worker(cwd, args, env = {}) {
-  return new Promise((done) => {
-    const child = spawn(process.execPath, [bin, ...args], {
-      cwd,
-      env: { ...process.env, ...env },
-    })
-    let stdout = ""
-    let stderr = ""
-    child.stdout.on("data", (chunk) => (stdout += chunk))
-    child.stderr.on("data", (chunk) => (stderr += chunk))
-    child.once("close", (code) => done({ code, stdout, stderr }))
-  })
-}
-
-const runtime = (dir) =>
-  JSON.parse(readFileSync(join(dir, ".worker", "runtime.json"), "utf8"))
-
-const servicePids = (dir) =>
-  Object.values(runtime(dir).services).map((service) => service.pid)
-
-async function waitFor(condition, timeoutMs = 20_000) {
-  const deadline = Date.now() + timeoutMs
-  while (!condition()) {
-    if (Date.now() > deadline) throw new Error("timed out")
-    await sleep(100)
-  }
-}
 
 async function getJson(url) {
   const response = await fetch(url)
@@ -107,12 +69,104 @@ const openWebSocket = (origin) =>
     socket.onerror = () => reject(new Error(`WebSocket to ${origin} failed`))
   })
 
-after(async () => {
-  await Promise.all(checkouts.map((dir) => worker(dir, ["down"])))
-  for (const dir of checkouts) rmSync(dir, { recursive: true, force: true })
+after(() => removeCheckouts())
+
+test("no other supervisor gets a private port between its release and the service", async () => {
+  const { port, release } = await heldPort()
+  const pair = { from: port, to: port + 2 }
+  await assert.rejects(heldPort(pair), /No free port/)
+  await release()
+  await assert.rejects(heldPort(pair), /No free port/)
+})
+
+// What a server on `port` says to a local client, undefined when none listens.
+const greeting = (port) =>
+  new Promise((done) => {
+    let text = ""
+    connect(port, "127.0.0.1")
+      .setEncoding("utf8")
+      .on("data", (chunk) => (text += chunk))
+      .once("end", () => done(text))
+      .once("error", () => done(undefined))
+  })
+
+async function unusedPair() {
+  for (;;) {
+    const from = 24_000 + 2 * randomInt(4_000)
+    const greetings = [await greeting(from), await greeting(from + 1)]
+    if (greetings.every((text) => text === undefined)) return from
+  }
+}
+
+// macOS lets a server listen on 127.0.0.1 at a port that another one serves on
+// every address, and then sends it the local clients of the other.
+for (const address of ["0.0.0.0", "::"])
+  for (const [which, offset] of [
+    ["private port", 0],
+    ["port next to it", 1],
+  ])
+    test(`a program on ${address} keeps its clients when it has the ${which}`, async () => {
+      const from = await unusedPair()
+      const pair = { from, to: from + 2 }
+      const program = createServer((client) => client.end("the program"))
+      program.listen(from + offset, address)
+      await once(program, "listening")
+      const held = await heldPort(pair).catch(() => undefined)
+      const heard = await greeting(from + offset)
+      await held?.release()
+      program.close()
+      await once(program, "close")
+      assert.equal(heard, "the program")
+      assert.equal(held, undefined, "the pair is skipped")
+
+      const free = await heldPort(pair)
+      await free.release()
+      assert.equal(free.port, from, "only the program made it skip the pair")
+    })
+
+test("the system never hands out a private port", async () => {
+  const { port, release } = await heldPort()
+  await release()
+  assert.ok(port >= 20_000 && port < 24_000)
+  const server = createServer().listen(0, "127.0.0.1")
+  await once(server, "listening")
+  assert.ok(server.address().port >= 24_000)
+  server.close()
 })
 
 describe("worker up", () => {
+  test("nothing can take a service's private port during setup", async () => {
+    const dir = checkout()
+    writeFileSync(
+      join(dir, "take-port.mjs"),
+      `import { readFileSync } from "node:fs"
+import { createServer } from "node:net"
+const { services } = JSON.parse(readFileSync(".worker/runtime.json", "utf8"))
+createServer()
+  .once("error", ({ code }) => process.exit(code === "EADDRINUSE" ? 0 : 1))
+  .listen(services.api.privatePort, "127.0.0.1", () => process.exit(1))
+`,
+    )
+    writeFileSync(
+      join(dir, "worker.config.mjs"),
+      `export default {
+  name: "my-app",
+  setup: [{ command: process.execPath, args: ["take-port.mjs"] }],
+  services: {
+    api: {
+      command: process.execPath,
+      args: ["server.mjs"],
+      env: { PORT: "\${port}" },
+      health: "/health",
+    },
+  },
+}
+`,
+    )
+    const { code, stderr } = await worker(dir, ["up"])
+    assert.equal(code, 0, stderr)
+  })
+
   test("starts a healthy env, is idempotent, and stops on down", async () => {
     const dir = checkout()
 
@@ -204,7 +258,8 @@ describe("worker up", () => {
     assert.match(result.stderr, /api exited \(1\)/)
     const env = runtime(dir)
     assert.equal(env.status, "failed")
-    assert.ok([env.pid, ...servicePids(dir)].every((pid) => !isAlive(pid)))
+    await waitFor(() => !isAlive(env.pid))
+    assert.ok(servicePids(dir).every((pid) => !isAlive(pid)))
     assert.equal((await worker(dir, ["status"])).code, 1)
   })
 
@@ -267,7 +322,7 @@ describe("worker up with resources", () => {
       )
       assert.deepEqual(record.owner, {
         host: hostname(),
-        pid: env.pid,
+        supervisor: env.pid,
         root: dir,
         groups: servicePids(dir),
       })
@@ -300,18 +355,20 @@ describe("worker up with resources", () => {
 describe("idle stop", () => {
   test("stops an env with no connection for the idle timeout", async () => {
     const dir = checkout()
-    const result = await worker(dir, ["up"], IDLE)
+    const result = await worker(dir, ["up"], {
+      WORKER_ENV_IDLE_TIMEOUT_MS: "5000",
+    })
     assert.equal(result.code, 0, result.stderr)
     const env = runtime(dir)
-    assert.equal(env.idleTimeoutMs, 1500)
+    assert.equal(env.idleTimeoutMs, 5000)
 
     const status = await worker(dir, ["status"])
     assert.match(
       status.stdout,
-      /Idle; it stops in [12]s unless a connection opens/,
+      /Idle; it stops in [1-5]s unless a connection opens/,
     )
     const json = JSON.parse((await worker(dir, ["status", "--json"])).stdout)
-    assert.ok(json.idleStopInMs > 0 && json.idleStopInMs <= 1500)
+    assert.ok(json.idleStopInMs > 0 && json.idleStopInMs <= 5000)
 
     const pids = servicePids(dir)
     await waitFor(() => !isAlive(env.pid))
