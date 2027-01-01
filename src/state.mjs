@@ -29,12 +29,7 @@ export function stateDir(root) {
   mkdirSync(dir, { recursive: true })
   if (realpathSync(dir) !== dir)
     throw new Error(`${dir} must be a real directory of this checkout`)
-  for (const file of [runtimeFile(root), setsFile(root)])
-    try {
-      chmodSync(file, PRIVATE)
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error
-    }
+  protectState(root)
   const ignore = join(dir, ".gitignore")
   if (!existsSync(ignore)) writeFileSync(ignore, "*\n")
   return dir
@@ -52,6 +47,18 @@ function readJson(file) {
 const PRIVATE = 0o600
 const runtimeFile = (root) => join(root, ".worker", "runtime.json")
 export const setsFile = (root) => join(root, ".worker", "sets.json")
+
+// Versions that left these files readable by all may have run here before, or
+// still run. Another user's files are theirs to correct.
+export function protectState(root) {
+  for (const file of [runtimeFile(root), setsFile(root)])
+    for (const path of [file, `${file}.tmp`])
+      try {
+        chmodSync(path, PRIVATE)
+      } catch (error) {
+        if (!["ENOENT", "ENOTDIR", "EPERM"].includes(error.code)) throw error
+      }
+}
 
 export const readRuntime = (root) => readJson(runtimeFile(root))
 

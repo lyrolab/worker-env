@@ -28,6 +28,7 @@ import { RESOURCE_TYPES } from "./resources.mjs"
 import {
   DEVELOPMENT,
   FAKES,
+  assertSamePlaces,
   providers,
   readSets,
   removeSet,
@@ -179,27 +180,14 @@ function handOver() {
 }
 process.on("SIGUSR2", handOver)
 
-const placesOf = (resources) =>
-  providers(resources)
-    .map(
-      ({ name, resource }) =>
-        `${name} (${resources[name].type} at ${resource.address})`,
-    )
-    .sort()
-    .join(", ")
-
-async function assertWhole({ id, resources: kept }, resources) {
-  const [before, now] = [placesOf(kept), placesOf(config.resources)]
-  if (before !== now)
-    throw new Error(
-      `The ${mode} data ${id} was created with the resources ${before || "none"}, and the config now has ${now || "none"}. Run with the config and variables it was created with, or remove it with \`worker down\`.`,
-    )
+async function assertWhole(set, resources) {
+  assertSamePlaces(mode, set, config.resources)
   for (const { name, resource } of resources) {
     if (RESOURCE_TYPES[config.resources[name].type].volatile) continue
     const records = await resource.list(config.name)
-    if (!records.some((record) => record.id === id))
+    if (!records.some((record) => record.id === set.id))
       throw new Error(
-        `resources.${name} no longer holds the ${mode} data ${id}; \`worker down\` removes what is left of it`,
+        `resources.${name} no longer holds the ${mode} data ${set.id}; \`worker down\` removes what is left of it`,
       )
   }
 }

@@ -10,13 +10,20 @@ import {
   resolveStep,
 } from "./config.mjs"
 import { isAlive, killGroups, runStep, sleep } from "./process.mjs"
-import { DEVELOPMENT, FAKES, otherData, readSets } from "./sets.mjs"
+import {
+  DEVELOPMENT,
+  FAKES,
+  assertSamePlaces,
+  otherData,
+  readSets,
+} from "./sets.mjs"
 import { StackError, ensureStack } from "./stack.mjs"
 import {
   LOCK_HELD_EXIT_CODE,
   SUPERVISOR_SCRIPT,
   handOverRequest,
   liveSupervisor,
+  protectState,
   readRuntime,
   requestHandOver,
   stateDir,
@@ -244,6 +251,8 @@ export async function up(args) {
       console.error(OLDER_SUPERVISOR)
       return 1
     }
+    const known = readSets(root)[mode]
+    if (known?.ready && !fresh) assertSamePlaces(mode, known, config.resources)
     if (running) {
       console.log(`Stopping the ${running.mode} services; their data stays`)
       if (!(await handOver(root, running.pid))) {
@@ -313,6 +322,21 @@ async function stopAndKeep(root) {
   return 0
 }
 
+// Versions without sets recorded neither the resources to drop nor a failed drop,
+// so only their state and log tell. Returns the id of an env of theirs whose
+// resources may remain.
+function unconfirmedRemoval(root) {
+  const runtime = readRuntime(root)
+  if (!runtime?.id || runtime.mode || runtime.root !== root) return undefined
+  const { id, status, resources } = runtime
+  const remains = ["stopped", "failed"].includes(status)
+    ? tail(join(root, ".worker", "supervisor.log"), Infinity).includes(
+        "Could not drop resource",
+      )
+    : !resources || Object.keys(resources).length > 0
+  return remains ? id : undefined
+}
+
 export async function down(args) {
   const unknown = args.filter((arg) => arg !== "--keep")
   if (unknown.length) {
@@ -320,13 +344,22 @@ export async function down(args) {
     return 1
   }
   const root = findRoot()
+  protectState(root)
   if (args.includes("--keep")) return stopAndKeep(root)
   for (;;) {
     const pid = liveSupervisor(root)
     if (pid) await stopEnv(root, pid)
+    protectState(root)
     await stopLocalOrphans(root)
     const modes = Object.keys(readSets(root))
     if (!modes.length) {
+      const older = unconfirmedRemoval(root)
+      if (older) {
+        console.error(
+          `An older version of worker-env started ${older}, and its data may remain. The next \`worker up\` here, or in another checkout of the project, collects it.`,
+        )
+        return 1
+      }
       if (!pid) console.log(`No worker env runs in ${root}`)
       return 0
     }
@@ -349,6 +382,7 @@ export async function down(args) {
 
 export async function status(args) {
   const root = findRoot()
+  protectState(root)
   const pid = liveSupervisor(root)
   const runtime = pid ? readRuntime(root) : undefined
   const env = runtime?.pid === pid ? runtime : undefined

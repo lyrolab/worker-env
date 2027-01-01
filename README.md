@@ -22,7 +22,7 @@ The commands find `worker.config.mjs` in the current directory or its nearest pa
 - `worker up` first starts the [shared stack](#shared-stack) when the config declares one, then [collects](#idle-stop-and-collection) envs whose supervisor died.
 - `worker status` exits 0 when the env runs, 1 otherwise. It shows the time left before the env stops for idleness; `--json` adds it as `idleStopInMs` (`null` while connections are open). It also shows [kept data](#kept-data) (`kept`) and data that could not be removed (`leftover`), as ids by mode.
 - `worker up --fakes` starts the env with fakes, or switches a live one to them; `worker up` switches it back. `--fakes --fresh` empties the data of the fakes first.
-- `worker down` stops the env, removes the data of both modes and exits 0, also when none runs. It also stops services that a killed supervisor left running. It exits 1 when some data could not be removed, which then stays on record for the next `worker down`.
+- `worker down` stops the env, removes the data of both modes and exits 0, also when none runs. It also stops services that a killed supervisor left running. It exits 1 when some data could not be removed, which then stays on record for the next `worker down`. It also exits 1 when an env started by version 2 or older may have left data, which the next `worker up` collects.
 - `worker down --keep` stops the env and keeps its data.
 
 Each checkout runs at most one env; separate checkouts (clones or worktrees) run side by side.

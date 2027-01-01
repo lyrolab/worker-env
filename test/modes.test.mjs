@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import {
+  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -7,6 +8,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -160,6 +162,23 @@ describe("worker up with paid services", { concurrency: true }, () => {
     assert.deepEqual(status.kept, {})
     assert.match(await ok(worker(dir, ["up"], MODES)), /Already running/)
   })
+
+  for (const args of [["status"], ["down"], ["down", "--keep"]])
+    test(`${args.join(" ")} closes state files an older version left open`, async () => {
+      const dir = checkout()
+      await ok(worker(dir, ["up"], MODES))
+      await ok(worker(dir, ["down", "--keep"], MODES))
+      const files = ["runtime.json", "sets.json"]
+        .flatMap((name) => [name, `${name}.tmp`])
+        .map((name) => join(dir, ".worker", name))
+      for (const file of files) {
+        if (!existsSync(file)) writeFileSync(file, "{}")
+        chmodSync(file, 0o644)
+      }
+      await worker(dir, args, MODES)
+      for (const file of files.filter(existsSync))
+        assert.equal(statSync(file).mode & 0o777, 0o600, file)
+    })
 
   test("refuses unknown options and --fresh on the development data", async () => {
     const dir = checkout()
@@ -396,9 +415,12 @@ describe(
     }
     const WRITTEN = { rows: ["written"], key: "written" }
     const exists = async (id) =>
-      (await provider({ type: "postgres", url: POSTGRES }).list(NAME)).some(
-        (record) => record.id === id,
-      ) || (await scanKeys(REDIS, `${id}*`)).length > 0
+      (
+        await provider({ type: "postgres", url: POSTGRES }).list(
+          id.split("_worker_")[0],
+        )
+      ).some((record) => record.id === id) ||
+      (await scanKeys(REDIS, `${id}*`)).length > 0
 
     async function developed(env = DATA) {
       const dir = checkout()
@@ -558,7 +580,8 @@ describe(
     }
 
     test("down before any switch fails while Postgres does not answer, then removes the data", async () => {
-      const { env, proxy, reopen } = await closablePostgres()
+      const { env: shared, proxy, reopen } = await closablePostgres()
+      const env = { ...shared, FIXTURE_NAME: "modes-outage" }
       const { dir, id } = await developed(env)
       proxy.close()
       const failed = await worker(dir, ["down"], env)
@@ -577,13 +600,14 @@ describe(
     for (const args of [["up"], ["up", "--fakes"]])
       test(`down removes what a first ${args.join(" ")} left when its supervisor was killed`, async () => {
         const dir = checkout()
-        await ok(worker(dir, args, DATA))
+        const env = { ...DATA, FIXTURE_NAME: `modes-killed${args.length}` }
+        await ok(worker(dir, args, env))
         const { id, pid } = runtime(dir)
         const orphans = servicePids(dir)
         process.kill(pid, "SIGKILL")
         await waitFor(() => !isAlive(pid))
         assert.ok(orphans.every(isAlive))
-        await ok(worker(dir, ["down"], DATA))
+        await ok(worker(dir, ["down"], env))
         assert.ok(orphans.every((orphan) => !isAlive(orphan)))
         assert.equal(await exists(id), false)
       })
@@ -606,6 +630,67 @@ describe(
       await ok(worker(dir, ["down", "--keep"], DATA))
       await ok(worker(dir, ["down"], moved))
       assert.equal(await exists(id), false)
+    })
+
+    test("a switch refused for another address leaves the running mode up", async () => {
+      const { dir, id } = await developed()
+      await ok(worker(dir, ["up", "--fakes"], DATA))
+      const fakes = runtime(dir)
+      const other = new URL(REDIS)
+      other.pathname = "/2"
+      const moved = { ...DATA, FIXTURE_REDIS_URL: other.href }
+      const { code, stderr } = await worker(dir, ["up"], moved)
+      assert.equal(code, 1)
+      assert.match(stderr, /Run with the config and variables/)
+      assert.deepEqual(await status(dir), {
+        status: "running",
+        mode: "fakes",
+        kept: { development: id },
+      })
+      assert.equal(runtime(dir).pid, fakes.pid)
+      await images(dir)
+      await assertResumed(dir, id)
+    })
+
+    // As version 2.0.0 leaves it: no sets, and no mode in the state.
+    const asOlderVersion = (dir, patch = {}) => {
+      const { mode: _, ...older } = runtime(dir)
+      writeRuntime(dir, { ...older, ...patch })
+      rmSync(join(dir, ".worker", "sets.json"), { force: true })
+    }
+    const OLDER = { ...DATA, FIXTURE_NAME: "modes-older" }
+
+    for (const [what, patch, log] of [
+      ["was killed", {}, ""],
+      [
+        "could not drop its database",
+        { status: "stopped" },
+        "Could not drop resource db: Postgres at localhost:5432\n",
+      ],
+    ])
+      test(`down reports the data of an older supervisor that ${what}`, async () => {
+        const env = { ...OLDER, FIXTURE_NAME: `modes-older${log.length}` }
+        const { dir, id } = await developed(env)
+        const { pid } = runtime(dir)
+        process.kill(pid, "SIGKILL")
+        await waitFor(() => !isAlive(pid))
+        asOlderVersion(dir, patch)
+        writeFileSync(join(dir, ".worker", "supervisor.log"), log)
+        const { code, stderr } = await worker(dir, ["down"], env)
+        assert.equal(code, 1)
+        assert.match(stderr, /The next `worker up` .* collects it/)
+        assert.ok(await exists(id))
+        await ok(worker(dir, ["up"], env))
+        assert.equal(await exists(id), false)
+        await ok(worker(dir, ["down"], env))
+      })
+
+    test("down succeeds after an older supervisor dropped everything", async () => {
+      const dir = checkout()
+      await ok(worker(dir, ["up"], OLDER))
+      await ok(worker(dir, ["down"], OLDER))
+      asOlderVersion(dir)
+      await ok(worker(dir, ["down"], OLDER))
     })
 
     test("development data survives a switch while Postgres does not answer", async () => {

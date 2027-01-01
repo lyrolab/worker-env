@@ -70,6 +70,24 @@ export const providers = (resources) =>
     resource: provider(options),
   }))
 
+const placesOf = (resources) =>
+  providers(resources)
+    .map(
+      ({ name, resource }) =>
+        `${name} (${resources[name].type} at ${resource.address})`,
+    )
+    .sort()
+    .join(", ")
+
+// Resumed elsewhere, a set would look empty and lose track of its data.
+export function assertSamePlaces(mode, { id, resources: kept }, resources) {
+  const [before, now] = [placesOf(kept), placesOf(resources)]
+  if (before !== now)
+    throw new SetsError(
+      `The ${mode} data ${id} was created with the resources ${before || "none"}, and the config now has ${now || "none"}. Run with the config and variables it was created with, or remove it with \`worker down\`.`,
+    )
+}
+
 // Resolves to whether every resource was dropped.
 async function dropResources(id, resources) {
   let dropped = true
