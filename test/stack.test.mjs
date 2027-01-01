@@ -165,16 +165,16 @@ describe("syncStack", () => {
   })
 
   test("names one repository whatever the URL form", () => {
-    const key = remoteKey("https://github.com/lyrolab/cotto")
-    assert.equal(remoteKey("git@github.com:lyrolab/cotto.git"), key)
-    assert.equal(remoteKey("ssh://git@github.com/lyrolab/cotto.git"), key)
-    assert.equal(remoteKey("https://GitHub.com/lyrolab/cotto/"), key)
-    assert.notEqual(remoteKey("https://github.com/LyroLab/Cotto"), key)
+    const key = remoteKey("https://github.com/lyrolab/example")
+    assert.equal(remoteKey("git@github.com:lyrolab/example.git"), key)
+    assert.equal(remoteKey("ssh://git@github.com/lyrolab/example.git"), key)
+    assert.equal(remoteKey("https://GitHub.com/lyrolab/example/"), key)
+    assert.notEqual(remoteKey("https://github.com/LyroLab/Example"), key)
     assert.notEqual(
-      remoteKey("ssh://git@github.com:2222/lyrolab/cotto.git"),
-      remoteKey("ssh://git@github.com/lyrolab/cotto.git"),
+      remoteKey("ssh://git@github.com:2222/lyrolab/example.git"),
+      remoteKey("ssh://git@github.com/lyrolab/example.git"),
     )
-    assert.notEqual(remoteKey("https://github.com/lyrolab/tasks"), key)
+    assert.notEqual(remoteKey("https://github.com/lyrolab/other"), key)
   })
 })
 
