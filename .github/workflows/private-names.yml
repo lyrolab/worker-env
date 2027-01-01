@@ -1,4 +1,5 @@
 name: Private names
+run-name: Private names
 
 on:
   push:
