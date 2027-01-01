@@ -27,6 +27,15 @@ export function checkout() {
   return dir
 }
 
+// The checkout is gone once a test fails, so its output shows why a service
+// stopped.
+const serviceLogs = (dir) =>
+  ["api", "web", "built"]
+    .map((name) => join(dir, ".worker", `${name}.log`))
+    .filter((file) => existsSync(file))
+    .map((file) => `\n${file}:\n${readFileSync(file, "utf8").slice(-2000)}`)
+    .join("\n")
+
 export function startWorker(cwd, args, env = {}) {
   const child = spawn(process.execPath, [bin, ...args], {
     cwd,
@@ -37,7 +46,10 @@ export function startWorker(cwd, args, env = {}) {
   child.stdout.on("data", (chunk) => (stdout += chunk))
   child.stderr.on("data", (chunk) => (stderr += chunk))
   const done = new Promise((resolve) =>
-    child.once("close", (code) => resolve({ code, stdout, stderr })),
+    child.once("close", (code) => {
+      if (code && args[0] === "up") stderr += serviceLogs(cwd)
+      resolve({ code, stdout, stderr })
+    }),
   )
   return { child, done }
 }

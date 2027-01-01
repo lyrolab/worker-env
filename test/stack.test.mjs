@@ -17,7 +17,7 @@ import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { after, beforeEach, describe, test } from "node:test"
-import { capture, freePort } from "../src/process.mjs"
+import { capture, freePort, heldPort } from "../src/process.mjs"
 import {
   driftedServices,
   elsewhere,
@@ -670,9 +670,7 @@ describe(
     })
 
     test("leaves a service alone when something else serves its ports", async () => {
-      const server = createServer().listen(0, "127.0.0.1")
-      await once(server, "listening")
-      const { port } = server.address()
+      const { port, release } = await heldPort()
       try {
         const { origin, clone } = repos()
         commit(origin, {
@@ -701,11 +699,10 @@ describe(
           "",
           "no container created",
         )
-        server.close()
-        await once(server, "close")
+        await release()
         assert.deepEqual(await servicesDown(dir, stack), ["web"])
       } finally {
-        server.close()
+        await release()
       }
     })
   },

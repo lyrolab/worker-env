@@ -16,7 +16,7 @@ import { join } from "node:path"
 import { after, describe, test } from "node:test"
 import pg from "pg"
 import { passThrough } from "../src/passthrough.mjs"
-import { capture, isAlive, sleep } from "../src/process.mjs"
+import { capture, freePort, isAlive, sleep } from "../src/process.mjs"
 import { redisCommand, scanKeys } from "../src/redis.mjs"
 import { provider } from "../src/resources.mjs"
 import { readSets } from "../src/sets.mjs"
@@ -58,6 +58,15 @@ async function ok(result) {
 const images = async (dir) => {
   const response = await fetch(`${runtime(dir).services.api.url}/images`)
   return response.json()
+}
+
+// Nothing holds a saved port between two supervisors, so another program may
+// take it meanwhile, which the log then tells.
+function assertSameOrigin(dir, before) {
+  const { port, origin } = before.services.web
+  const log = readFileSync(join(dir, ".worker", "supervisor.log"), "utf8")
+  if (!log.includes(`Port ${port} of web was taken`))
+    assert.equal(runtime(dir).services.web.origin, origin)
 }
 
 describe("worker up with paid services", { concurrency: true }, () => {
@@ -125,15 +134,10 @@ describe("worker up with paid services", { concurrency: true }, () => {
     const fakes = runtime(dir)
     assert.notEqual(fakes.id, development.id)
     await ok(worker(dir, ["up"], MODES))
-    const back = runtime(dir)
-    assert.equal(back.id, development.id)
-    assert.equal(
-      back.services.web.origin,
-      development.services.web.origin,
-      "data that holds an origin stays right",
-    )
+    assert.equal(runtime(dir).id, development.id)
+    assertSameOrigin(dir, development)
     await ok(worker(dir, ["up", "--fakes"], MODES))
-    assert.equal(runtime(dir).services.web.origin, fakes.services.web.origin)
+    assertSameOrigin(dir, fakes)
     const ids = readFileSync(join(dir, "setup.txt"), "utf8")
       .trim()
       .split("\n")
@@ -569,7 +573,7 @@ describe(
     async function closablePostgres() {
       const { hostname, port } = new URL(POSTGRES)
       assert.match(hostname, /^(localhost|127\.0\.0\.1)$/)
-      const proxy = await passThrough(Number(port), () => {})
+      const proxy = await passThrough(Number(port), () => {}, await freePort())
       const url = new URL(POSTGRES)
       url.port = proxy.port
       return {

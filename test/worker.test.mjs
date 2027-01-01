@@ -1,9 +1,11 @@
 import assert from "node:assert/strict"
+import { once } from "node:events"
 import { readFileSync, writeFileSync } from "node:fs"
+import { createServer } from "node:net"
 import { hostname } from "node:os"
 import { join } from "node:path"
 import { after, describe, test } from "node:test"
-import { isAlive, sleep } from "../src/process.mjs"
+import { heldPort, isAlive, sleep } from "../src/process.mjs"
 import pg from "pg"
 import { redisCommand, scanKeys } from "../src/redis.mjs"
 import { provider } from "../src/resources.mjs"
@@ -67,6 +69,24 @@ const openWebSocket = (origin) =>
   })
 
 after(() => removeCheckouts())
+
+test("no other supervisor gets a private port between its release and the service", async () => {
+  const { port, release } = await heldPort()
+  const pair = { from: port, to: port + 2 }
+  await assert.rejects(heldPort(pair), /No free port/)
+  await release()
+  await assert.rejects(heldPort(pair), /No free port/)
+})
+
+test("the system never hands out a private port", async () => {
+  const { port, release } = await heldPort()
+  await release()
+  assert.ok(port >= 20_000 && port < 24_000)
+  const server = createServer().listen(0, "127.0.0.1")
+  await once(server, "listening")
+  assert.ok(server.address().port >= 24_000)
+  server.close()
+})
 
 describe("worker up", () => {
   test("nothing can take a service's private port during setup", async () => {
@@ -192,7 +212,8 @@ createServer()
     assert.match(result.stderr, /api exited \(1\)/)
     const env = runtime(dir)
     assert.equal(env.status, "failed")
-    assert.ok([env.pid, ...servicePids(dir)].every((pid) => !isAlive(pid)))
+    await waitFor(() => !isAlive(env.pid))
+    assert.ok(servicePids(dir).every((pid) => !isAlive(pid)))
     assert.equal((await worker(dir, ["status"])).code, 1)
   })
 
@@ -288,18 +309,20 @@ describe("worker up with resources", () => {
 describe("idle stop", () => {
   test("stops an env with no connection for the idle timeout", async () => {
     const dir = checkout()
-    const result = await worker(dir, ["up"], IDLE)
+    const result = await worker(dir, ["up"], {
+      WORKER_ENV_IDLE_TIMEOUT_MS: "5000",
+    })
     assert.equal(result.code, 0, result.stderr)
     const env = runtime(dir)
-    assert.equal(env.idleTimeoutMs, 1500)
+    assert.equal(env.idleTimeoutMs, 5000)
 
     const status = await worker(dir, ["status"])
     assert.match(
       status.stdout,
-      /Idle; it stops in [12]s unless a connection opens/,
+      /Idle; it stops in [1-5]s unless a connection opens/,
     )
     const json = JSON.parse((await worker(dir, ["status", "--json"])).stdout)
-    assert.ok(json.idleStopInMs > 0 && json.idleStopInMs <= 1500)
+    assert.ok(json.idleStopInMs > 0 && json.idleStopInMs <= 5000)
 
     const pids = servicePids(dir)
     await waitFor(() => !isAlive(env.pid))

@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process"
+import { randomInt } from "node:crypto"
 import { closeSync, openSync, readlinkSync } from "node:fs"
 import { createServer } from "node:net"
 
@@ -49,18 +50,39 @@ export function leadsGroupIn(pgid, root) {
   return cwd === root || cwd.startsWith(`${root}/`)
 }
 
-// A free port nothing else can take until `release`.
-export const heldPort = () =>
+const listening = (port) =>
   new Promise((done, reject) => {
     const server = createServer((client) => client.destroy())
     server.once("error", reject)
-    server.listen(0, "127.0.0.1", () =>
-      done({
-        port: server.address().port,
-        release: () => new Promise((released) => server.close(released)),
-      }),
-    )
+    server.listen(port, "127.0.0.1", () => done(server))
   })
+
+const closed = (server) => new Promise((done) => server.close(done))
+
+// Below the ports systems hand out on their own: from 32768 on Linux, 49152 on
+// macOS.
+const PRIVATE_PORTS = { from: 20_000, to: 24_000 }
+
+// A port for a server that is yet to listen on it. Nothing takes it until
+// `release`, and nothing that asks the system for any port gets it after. The
+// next port stays taken while this process lives, so other supervisors skip the
+// pair between `release` and the moment the server listens.
+export async function heldPort({ from, to } = PRIVATE_PORTS) {
+  const pairs = Math.floor((to - from) / 2)
+  const first = randomInt(pairs)
+  for (let index = 0; index < pairs; index++) {
+    const port = from + 2 * ((first + index) % pairs)
+    const guard = await listening(port + 1).catch(() => undefined)
+    if (!guard) continue
+    const held = await listening(port).catch(() => undefined)
+    if (held) {
+      guard.unref()
+      return { port, release: () => closed(held) }
+    }
+    await closed(guard)
+  }
+  throw new Error(`No free port between ${from} and ${to}`)
+}
 
 export async function freePort() {
   const { port, release } = await heldPort()
