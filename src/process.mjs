@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process"
+import { execFile, spawn, spawnSync } from "node:child_process"
 import { randomInt } from "node:crypto"
 import { closeSync, openSync, readlinkSync } from "node:fs"
 import { connect, createServer } from "node:net"
@@ -13,6 +13,25 @@ export function capture(command, args, options = {}) {
     stderr: (result.stderr ?? result.error?.message ?? "").trim(),
   }
 }
+
+// `capture` for a process that has others to answer meanwhile. The command is
+// killed after `timeoutMs`.
+export const captureWithin = (timeoutMs, command, args) =>
+  new Promise((done) =>
+    execFile(
+      command,
+      args,
+      { timeout: timeoutMs, killSignal: "SIGKILL" },
+      (error, stdout, stderr) =>
+        done({
+          ok: !error,
+          code: error?.code,
+          timedOut: Boolean(error?.killed),
+          stdout: stdout.trim(),
+          stderr: stderr.trim() || (error?.message ?? ""),
+        }),
+    ),
+  )
 
 export function isAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false

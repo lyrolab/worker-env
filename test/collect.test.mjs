@@ -140,7 +140,7 @@ test("only the user reads the files that hold credentials", () => {
   }
   try {
     stateDir(root)
-    expose(`${file}.tmp`)
+    expose(`${file}.${process.pid}.tmp`)
     writeSets(root, { development: {} })
     writeRuntime(root, {})
     assert.equal(mode(file), 0o600)

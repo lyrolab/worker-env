@@ -7,6 +7,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -15,11 +16,12 @@ import {
 } from "node:fs"
 import { join } from "node:path"
 import { commandLine, isAlive } from "./process.mjs"
+import { acquire } from "./verify.mjs"
 
 export const SUPERVISOR_SCRIPT = "supervisor.mjs"
 export const LOCK_HELD_EXIT_CODE = 3
 // What may follow the root, so that `/app` is not taken for `/app-2`.
-const SUPERVISOR_ARGS = /^( (development|fakes|remove)( fresh)?)?$/
+const SUPERVISOR_ARGS = /^( (development|fakes|remove)( (fresh|fakes))?)?$/
 
 export const newEnvId = (name) =>
   `${name}_worker_${randomBytes(6).toString("hex")}`
@@ -48,16 +50,36 @@ const PRIVATE = 0o600
 const runtimeFile = (root) => join(root, ".worker", "runtime.json")
 export const setsFile = (root) => join(root, ".worker", "sets.json")
 
+// What a process writes before it takes effect, named after it so that no two
+// share one. Older versions shared the name without a pid.
+const temporary = (path) => `${path}.${process.pid}.tmp`
+const TEMPORARY = /^(.+\.json|dev\.lock)(?:\.(\d+))?\.tmp$/
+
+function temporaries(root) {
+  try {
+    return readdirSync(join(root, ".worker")).flatMap((name) => {
+      const match = TEMPORARY.exec(name)
+      const path = join(root, ".worker", name)
+      return match ? [{ path, pid: match[2] && Number(match[2]) }] : []
+    })
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR"].includes(error.code)) return []
+    throw error
+  }
+}
+
 // Versions that left these files readable by all may have run here before, or
 // still run. Another user's files are theirs to correct.
 export function protectState(root) {
-  for (const file of [runtimeFile(root), setsFile(root)])
-    for (const path of [file, `${file}.tmp`])
-      try {
-        chmodSync(path, PRIVATE)
-      } catch (error) {
-        if (!["ENOENT", "ENOTDIR", "EPERM"].includes(error.code)) throw error
-      }
+  const files = temporaries(root)
+    .map(({ path }) => path)
+    .filter((path) => path.includes(".json"))
+  for (const path of [runtimeFile(root), setsFile(root), ...files])
+    try {
+      chmodSync(path, PRIVATE)
+    } catch (error) {
+      if (!["ENOENT", "ENOTDIR", "EPERM"].includes(error.code)) throw error
+    }
 }
 
 export const readRuntime = (root) => readJson(runtimeFile(root))
@@ -66,14 +88,15 @@ export const readRuntime = (root) => readJson(runtimeFile(root))
 // never seen half written. The mode is set apart too, since a temporary file
 // left by a crash keeps its own.
 export function writeJson(file, value) {
-  const fd = openSync(`${file}.tmp`, "w", PRIVATE)
+  const next = temporary(file)
+  const fd = openSync(next, "w", PRIVATE)
   try {
     fchmodSync(fd, PRIVATE)
     writeFileSync(fd, `${JSON.stringify(value, null, 2)}\n`)
   } finally {
     closeSync(fd)
   }
-  renameSync(`${file}.tmp`, file)
+  renameSync(next, file)
 }
 
 export const writeRuntime = (root, runtime) =>
@@ -91,33 +114,44 @@ export const requestHandOver = (root, pid) =>
 export const withdrawHandOver = (root) =>
   rmSync(handOverFile(root), { force: true })
 
+// Names the supervisor asked to remove the fakes while it runs development.
+const fakesRemovalFile = (root) => join(root, ".worker", "remove-fakes.json")
+
+export const fakesRemovalRequest = (root) =>
+  readJson(fakesRemovalFile(root))?.pid
+
+export const requestFakesRemoval = (root, pid) =>
+  writeJson(fakesRemovalFile(root), { pid })
+
+export const withdrawFakesRemoval = (root) =>
+  rmSync(fakesRemovalFile(root), { force: true })
+
 const lockDir = (root) => join(root, ".worker", "dev.lock")
 
 export const readLockOwner = (root) => readJson(join(lockDir(root), "owner"))
 
-function ofAnotherUser(pid) {
-  try {
-    process.kill(pid, 0)
-    return false
-  } catch (error) {
-    return error.code === "EPERM"
-  }
-}
-
 // A reused pid would otherwise make an unrelated process look like this
-// checkout's supervisor. A live process whose command line is hidden (another
-// user's, on a host that mounts /proc with hidepid) counts as a supervisor:
-// dropping a live env's resources is worse than keeping a dead one's.
+// checkout's supervisor. A live process whose command line cannot be read (`ps`
+// failed, or /proc is mounted with hidepid) counts as a supervisor: dropping a
+// live env's resources is worse than keeping a dead one's.
 export function isSupervisor(pid, root) {
   if (!isAlive(pid)) return false
   const command = commandLine(pid)
-  if (command === "") return ofAnotherUser(pid)
-  const [, args] = command.split(`${SUPERVISOR_SCRIPT} ${root}`)
+  if (command === "") return isAlive(pid)
+  const args = supervisorArgs(command, root)
   return args !== undefined && SUPERVISOR_ARGS.test(args)
 }
 
-// Between mkdir and writing the owner file the lock has no owner yet; a fresh
-// ownerless lock is a supervisor starting, not a stale one.
+const supervisorArgs = (command, root) =>
+  command.split(`${SUPERVISOR_SCRIPT} ${root}`)[1]
+
+// What a supervisor was started for: a mode, or "remove". It is empty for versions
+// without modes, and undefined when the command line cannot be read.
+export const supervisorTask = (pid, root) =>
+  supervisorArgs(commandLine(pid), root)?.trim().split(" ")[0]
+
+// Older versions create the lock before its owner file; a fresh ownerless lock is
+// a supervisor of theirs starting, not a stale one.
 const startingLock = (root) => {
   try {
     return Date.now() - statSync(lockDir(root)).mtimeMs < 5_000
@@ -133,30 +167,71 @@ export function liveSupervisor(root) {
 
 export class LockHeldError extends Error {}
 
-export function acquireLock(root) {
-  const dir = lockDir(root)
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      mkdirSync(dir)
-      writeFileSync(join(dir, "owner"), JSON.stringify({ pid: process.pid }))
-      return
-    } catch (error) {
-      if (error.code !== "EEXIST") throw error
-      if (!readLockOwner(root) && startingLock(root))
-        throw new LockHeldError(`A worker env is starting in ${root}`)
-      const pid = liveSupervisor(root)
-      if (pid)
-        throw new LockHeldError(
-          `A worker env already runs in ${root} (supervisor pid ${pid})`,
-        )
-      rmSync(dir, { recursive: true, force: true })
-    }
+export const ownsLock = (root) => readLockOwner(root)?.pid === process.pid
+
+// The lock appears with its owner in it and goes as a whole, so no other process
+// ever sees, or removes, half of one.
+function takeFreeLock(root) {
+  const next = temporary(lockDir(root))
+  rmSync(next, { recursive: true, force: true })
+  mkdirSync(next)
+  writeFileSync(join(next, "owner"), JSON.stringify({ pid: process.pid }))
+  try {
+    if (existsSync(lockDir(root))) return false
+    renameSync(next, lockDir(root))
+    return true
+  } catch (error) {
+    if (["EEXIST", "ENOTEMPTY"].includes(error.code)) return false
+    throw error
+  } finally {
+    rmSync(next, { recursive: true, force: true })
   }
-  throw new Error(`Could not acquire ${dir}`)
+}
+
+function removeLock(root) {
+  const gone = temporary(lockDir(root))
+  renameSync(lockDir(root), gone)
+  rmSync(gone, { recursive: true, force: true })
+}
+
+function assertNotHeld(root) {
+  if (!readLockOwner(root) && startingLock(root))
+    throw new LockHeldError(`A worker env is starting in ${root}`)
+  const pid = liveSupervisor(root)
+  if (pid)
+    throw new LockHeldError(
+      `A worker env already runs in ${root} (supervisor pid ${pid})`,
+    )
+}
+
+// Only one process at a time judges a dead owner's lock and removes it, or a
+// second one would remove the lock the first has just taken.
+async function takeOverLock(root) {
+  const turn = await acquire([`${lockDir(root)}.takeover`], 30)
+  if (!turn) throw new LockHeldError(`Another process takes over ${root}`)
+  try {
+    if (existsSync(lockDir(root))) {
+      assertNotHeld(root)
+      removeLock(root)
+    }
+    if (!takeFreeLock(root))
+      throw new LockHeldError(`A worker env is starting in ${root}`)
+  } finally {
+    await turn.release()
+  }
+}
+
+// The holder also removes what dead processes, or versions that are gone, left
+// half written.
+export async function acquireLock(root) {
+  if (!takeFreeLock(root)) {
+    assertNotHeld(root)
+    await takeOverLock(root)
+  }
+  for (const { path, pid } of temporaries(root))
+    if (!isAlive(pid)) rmSync(path, { recursive: true, force: true })
 }
 
 export function releaseLock(root) {
-  const owner = readLockOwner(root)
-  if (!owner || owner.pid === process.pid)
-    rmSync(lockDir(root), { recursive: true, force: true })
+  if (ownsLock(root)) removeLock(root)
 }

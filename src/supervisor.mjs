@@ -1,10 +1,11 @@
 // Detached supervisor of one worker env, started by `worker up` with the checkout
 // root, the mode and `fresh` to empty that mode's data first. Any service exit,
 // failed startup or termination signal tears the whole env down and drops its
-// resources; logs stay in .worker/. SIGUSR2 asks it to stop and keep its data.
-// From then on only the idle stop of a mode, `--fresh` and `worker down` drop
-// that mode's data: see sets.mjs. `worker down` starts this script with `remove`
-// to drop the data that no supervisor dropped.
+// resources; logs stay in .worker/. SIGUSR2 asks it to stop and keep its data, or
+// to remove the kept fakes while it runs development: see the requests in
+// state.mjs. Data once kept is dropped only by the idle stop of its mode,
+// `--fresh` and `worker down`: see sets.mjs. `worker down` starts this script with
+// `remove`, and `fakes` to remove only those, to drop what no supervisor dropped.
 // Each service port is a pass-through to the server's private port, and the env
 // stops once no connection has been open on any of them for the idle timeout.
 import { hostname } from "node:os"
@@ -23,6 +24,7 @@ import {
   spawnLogged,
   waitForHttp,
 } from "./process.mjs"
+import { stopLocalOrphans } from "./collect.mjs"
 import { holdPort, passThrough } from "./passthrough.mjs"
 import { RESOURCE_TYPES } from "./resources.mjs"
 import {
@@ -32,15 +34,19 @@ import {
   providers,
   readSets,
   removeSet,
-  writeSets,
+  updateSet,
 } from "./sets.mjs"
 import {
   LOCK_HELD_EXIT_CODE,
   LockHeldError,
   acquireLock,
+  fakesRemovalRequest,
+  handOverRequest,
   newEnvId,
+  readRuntime,
   releaseLock,
   stateDir,
+  withdrawFakesRemoval,
   withdrawHandOver,
   writeRuntime,
 } from "./state.mjs"
@@ -49,16 +55,21 @@ const [root, mode = DEVELOPMENT, option] = process.argv.slice(2)
 const state = stateDir(root)
 
 try {
-  acquireLock(root)
+  await acquireLock(root)
 } catch (error) {
   console.error(error.message)
   process.exit(error instanceof LockHeldError ? LOCK_HELD_EXIT_CODE : 1)
 }
 
 if (mode === "remove") {
+  // It goes on when the command that started it no longer listens.
+  for (const output of [process.stdout, process.stderr])
+    output.on("error", () => {})
   let removed = true
   try {
-    for (const kept of Object.keys(readSets(root)))
+    if (option === FAKES && readRuntime(root)?.mode === FAKES)
+      await stopLocalOrphans(root)
+    for (const kept of option ? [option] : Object.keys(readSets(root)))
       removed = (await removeSet(root, kept)) && removed
   } catch (error) {
     removed = false
@@ -68,6 +79,7 @@ if (mode === "remove") {
   process.exit(removed ? 0 : 1)
 }
 withdrawHandOver(root)
+withdrawFakesRemoval(root)
 
 const children = new Set()
 // Versions that know nothing of sets collect a dead `pid`, even one they read
@@ -75,15 +87,17 @@ const children = new Set()
 const owner = { host: hostname(), supervisor: process.pid, root, groups: [] }
 const ports = {}
 let config
-let sets = {}
 let runtime = {
   pid: process.pid,
   root,
   mode,
+  removesFakes: true,
   status: "starting",
   startedAt: new Date().toISOString(),
 }
 let cleanupPromise
+let fakesRemoval
+let serverChange
 const fronts = []
 let connections = 0
 let idleTimer
@@ -93,16 +107,25 @@ const save = (patch) => {
   writeRuntime(root, runtime)
 }
 
-function saveSet(set) {
-  const next = { ...sets, [mode]: set }
-  writeSets(root, next)
-  sets = next
-}
+const saveSet = (set) => updateSet(root, mode, set)
 
 const track = (child) => {
   children.add(child)
   child.once("exit", () => children.delete(child))
   return child
+}
+
+// Comes before each step of the start, so that none begins once cleanup has.
+function assertStarting() {
+  if (cleanupPromise) throw new Error("The env is stopping")
+}
+
+// What the start creates, records or drops on a server, one at a time. Cleanup
+// waits for the one in flight, which would otherwise outlive what it drops.
+function onServer(change) {
+  assertStarting()
+  serverChange = change()
+  return serverChange
 }
 
 // What cannot be removed stays named, for the next `worker up` or `worker down`.
@@ -120,7 +143,9 @@ function cleanup({ error, stoppedBy } = {}) {
     clearTimeout(idleTimer)
     save({ status: "stopping", ...(stoppedBy && { stoppedBy }) })
     await killGroups([...children].map((child) => child.pid))
+    await serverChange?.catch(() => {})
     await removeUnlessKept(stoppedBy === "idle")
+    await fakesRemoval
     save({
       status: error ? "failed" : "stopped",
       ...(error && { error }),
@@ -157,7 +182,11 @@ function armIdle() {
 }
 
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"])
-  process.on(signal, () => void cleanup())
+  process.on(signal, () => {
+    void cleanup()
+    // Tells the command that sent it, even when the record was deleted.
+    save({})
+  })
 
 // Data is kept before anything stops, so a switch interrupted at any point
 // leaves it to the next `worker up`. An env that never ran has none to keep.
@@ -178,7 +207,28 @@ function handOver() {
     }
   void cleanup()
 }
-process.on("SIGUSR2", handOver)
+
+// The lock stays held until the removal ends, so no fakes start on that data.
+function removeFakes() {
+  if (mode !== DEVELOPMENT) {
+    withdrawFakesRemoval(root)
+    return
+  }
+  if (cleanupPromise) return
+  fakesRemoval ??= removeSet(root, FAKES)
+    .catch((error) =>
+      console.error(`Could not remove the fakes data: ${error.message}`),
+    )
+    .then(() => {
+      fakesRemoval = undefined
+      withdrawFakesRemoval(root)
+    })
+}
+
+process.on("SIGUSR2", () => {
+  if (fakesRemovalRequest(root) === process.pid) removeFakes()
+  if (handOverRequest(root) === process.pid) handOver()
+})
 
 async function assertWhole(set, resources) {
   assertSamePlaces(mode, set, config.resources)
@@ -200,7 +250,7 @@ async function reservePort(name, wanted, listen) {
 
 async function start() {
   save({})
-  sets = readSets(root)
+  let sets = readSets(root)
   config = await loadConfig(root, mode)
   const paidServices = paidServiceStates(config, mode)
   save({ name: config.name, idleTimeoutMs: idleTimeoutMs(config) })
@@ -224,12 +274,13 @@ async function start() {
   if (resumed) await assertWhole(resumed, resources)
   for (const [other, set] of Object.entries(sets)) {
     if (other === mode ? resumed : set.ready) continue
-    if (!(await removeSet(root, other)) && other === mode)
+    const removed = await onServer(() => removeSet(root, other))
+    if (!removed && other === mode)
       throw new Error(
         `Could not remove the previous ${mode} data ${set.id}; \`worker down\` tries again and says more`,
       )
   }
-  if (cleanupPromise) return
+  assertStarting()
   sets = readSets(root)
   if (!resumed) saveSet({ id, ready: false, resources: config.resources })
 
@@ -237,9 +288,9 @@ async function start() {
   const values = { id, name: config.name, root, host }
   const exposed = {}
   for (const { name, resource } of resources) {
-    if (cleanupPromise) return
-    if (resumed) await resource.recordOwner(id, owner)
-    else await resource.create(id, owner)
+    await onServer(() =>
+      resumed ? resource.recordOwner(id, owner) : resource.create(id, owner),
+    )
     const resourceValues = resource.values(id)
     exposed[name] = { type: config.resources[name].type, ...resourceValues }
     for (const [key, value] of Object.entries(resourceValues))
@@ -285,13 +336,15 @@ async function start() {
   save({ services })
 
   const setupLog = join(state, "setup.log")
-  for (const [index, step] of resumed ? [] : config.setup.entries())
+  for (const [index, step] of resumed ? [] : config.setup.entries()) {
+    assertStarting()
     await runStep({
       ...resolve(step, values),
       label: `setup[${index}]`,
       logFile: setupLog,
       onSpawn: track,
     })
+  }
 
   for (const [name, service] of served) {
     const own = {
@@ -301,7 +354,7 @@ async function start() {
       origin: services[name].origin,
     }
     await privatePorts[name].release()
-    if (cleanupPromise) return
+    assertStarting()
     const child = track(
       spawnLogged({
         ...resolve(service, own),
@@ -324,7 +377,8 @@ async function start() {
   save({ services })
 
   owner.groups = Object.values(services).map((service) => service.pid)
-  for (const { resource } of resources) await resource.recordOwner(id, owner)
+  for (const { resource } of resources)
+    await onServer(() => resource.recordOwner(id, owner))
 
   const running = () => !cleanupPromise
   const ready = await Promise.all(
@@ -338,7 +392,7 @@ async function start() {
       ),
     ),
   )
-  if (!running()) return
+  assertStarting()
   const late = served.filter((_, index) => !ready[index])
   if (late.length)
     throw new Error(

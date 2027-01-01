@@ -2,7 +2,7 @@
 // refuses names outside the env id pattern, so resources nobody created through
 // worker-env stay out of reach.
 import pg from "pg"
-import { capture } from "./process.mjs"
+import { captureWithin } from "./process.mjs"
 import { scan, withRedis } from "./redis.mjs"
 
 const ENV_ID_PATTERN = /^[a-z][a-z0-9-]*_worker_[0-9a-f]{12}$/
@@ -26,24 +26,53 @@ function parseOwner(text) {
   }
 }
 
-function assertContainer(container, label) {
-  const running = capture("docker", [
+const EXEC_LIMIT_S = 30
+// SIGKILL comes second: on its own it ends timeout(1) too, which leaves a zombie in
+// the container.
+const TIMEOUT = ["timeout", "-k", "5", String(EXEC_LIMIT_S)]
+// 124 from GNU, 143 from BusyBox.
+const TIMED_OUT = [124, 143]
+// Also what a lack of memory gives.
+const KILLED = 137
+
+// The container ends a command first: killing `docker` alone would leave the
+// command running in there.
+const docker = (args) =>
+  captureWithin((EXEC_LIMIT_S + 10) * 1000, "docker", args)
+
+async function assertContainer(container, label) {
+  const running = await docker([
     "inspect",
     "-f",
     "{{.State.Running}}",
     container,
   ])
+  if (running.timedOut)
+    throw new ResourceError(`${label}: docker does not answer.`)
   if (running.stdout !== "true")
     throw new ResourceError(`${label}: container ${container} is not running.`)
 }
 
-function dockerExec(container, args) {
-  const result = capture("docker", ["exec", container, ...args])
-  if (!result.ok)
+async function dockerExec(container, args) {
+  const { ok, code, timedOut, stdout, stderr } = await docker([
+    "exec",
+    container,
+    ...TIMEOUT,
+    ...args,
+  ])
+  if (timedOut || TIMED_OUT.includes(code))
     throw new ResourceError(
-      `${args[0]} in ${container} failed: ${result.stderr || result.stdout}`,
+      `${args[0]} in ${container} did not finish within ${EXEC_LIMIT_S} s`,
     )
-  return result.stdout
+  if (code === KILLED)
+    throw new ResourceError(
+      `${args[0]} in ${container} was killed, by its time limit or for lack of memory`,
+    )
+  if (!ok)
+    throw new ResourceError(
+      `${args[0]} in ${container} failed: ${stderr || stdout}`,
+    )
+  return stdout
 }
 
 function databaseUrl(base, database) {
@@ -130,18 +159,18 @@ function mongo({ container, url }) {
     create: (id, owner) => provider.recordOwner(id, owner),
     async recordOwner(id, owner) {
       assertEnvId(id)
-      mongosh(
+      await mongosh(
         id,
         `db.getCollection("${OWNER}").replaceOne({ _id: "owner" }, ${JSON.stringify(owner)}, { upsert: true })`,
       )
     },
     async drop(id) {
       assertEnvId(id)
-      mongosh(id, "db.dropDatabase()")
+      await mongosh(id, "db.dropDatabase()")
     },
     async list(name) {
       const databases = JSON.parse(
-        mongosh(
+        await mongosh(
           "admin",
           `JSON.stringify(db.adminCommand({ listDatabases: 1, nameOnly: true }).databases.map((d) => d.name).filter((n) => n.startsWith("${name}_worker_")).map((n) => [n, db.getSiblingDB(n).getCollection("${OWNER}").findOne({ _id: "owner" }, { _id: 0 })]))`,
         ),

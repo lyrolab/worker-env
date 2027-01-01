@@ -13,6 +13,7 @@ npx worker up --fakes   # the same with every paid service fake, on data of its 
 npx worker status   # print the env of this checkout (--json for the runtime record)
 npx worker down     # stop the env, wait for teardown and remove its data
 npx worker down --keep   # stop the env; the next up resumes its data
+npx worker down --fakes  # remove the fakes only; development stays as it is
 npx worker verify -- pnpm test   # run a heavy command once a host-wide slot is free
 ```
 
@@ -24,6 +25,9 @@ The commands find `worker.config.mjs` in the current directory or its nearest pa
 - `worker up --fakes` starts the env with fakes, or switches a live one to them; `worker up` switches it back. `--fakes --fresh` empties the data of the fakes first.
 - `worker down` stops the env, removes the data of both modes and exits 0, also when none runs. It also stops services that a killed supervisor left running. It exits 1 when some data could not be removed, which then stays on record for the next `worker down`. It also exits 1 when an env started by version 2 or older may have left data, which the next `worker up` collects.
 - `worker down --keep` stops the env and keeps its data.
+- No command cuts a removal of data short. One that finds data being removed waits for it, 60 seconds at most, then exits 1 and says what it waited for. The removal goes on, and the same command run again completes the rest.
+- When `.worker/runtime.json` is deleted while an env runs, `worker down` and `worker down --keep` still stop that env, after 5 seconds. So does `worker down --fakes` when it runs the fakes. `worker up`, and `worker down --fakes` when development runs and fakes are kept, exit 1 and say how to stop it.
+- `worker down --fakes` removes the [fakes](#real-or-fake-services) only, running or kept, and exits 0, also when there are none. It never stops development or removes its data, even when a `worker up` runs at the same time. It exits 1 when some data could not be removed, when it has waited 60 seconds, which it then explains, and when version 2.1 or older started the development env that runs while fakes are kept, which it then leaves as they are. It cannot be combined with `--keep`.
 
 Each checkout runs at most one env; separate checkouts (clones or worktrees) run side by side.
 
@@ -38,8 +42,9 @@ Each checkout runs at most one env; separate checkouts (clones or worktrees) run
   - `runtime.json`: id, supervisor pid, `mode` (`development` or `fakes`), status (`starting`, `running`, `stopping`, `stopped`, `failed`), the error that stopped the env, `stoppedBy: "idle"` after an idle stop, `paidServices` (each one's `key` variable and `state`, `real` or `fake`, when the config names some), the idle timeout and `idleSince` (when the last connection closed, `null` while one is open), and each service's port, private port, URL, origin, pid and log.
   - `sets.json`: the data of each mode, from its creation until all of it is removed: id, ports, resources with their URLs and keys, and whether it is [kept](#kept-data); also the checkout it belongs to. Like `runtime.json`, it holds credentials, so only its owner can read it.
   - `hand-over.json`: the supervisor last asked to stop and keep its data.
+  - `remove-fakes.json`: the supervisor asked to remove the fakes while it runs development, until it has answered.
+  - `dev.lock`: the process that runs the env or removes its data. Only that process changes `sets.json`. The lock of a dead one is taken over by the next command, one at a time, which on Linux needs util-linux `flock(1)`.
   - `<service>.log`, `install.log`, `setup.log`, `supervisor.log`.
-  - `dev.lock`: held by the live supervisor.
 
 ## Configuration
 
@@ -146,12 +151,12 @@ Each resource is a database or prefix of the env on a server every env of the ho
 
 The owner of each resource is recorded as `{ host, supervisor, root, groups }`: host name, supervisor pid, checkout root and service process groups.
 
-| `type`      | Keys                                     | Created on the shared server                                                                             | Owner record                    | Values            |
-| ----------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------- | ----------------- |
-| `postgres`  | `url` (required)                         | Database `<id>`; dropped `WITH (FORCE)`. Postgres 13 or later; the URL's user needs `CREATEDB`.          | Database comment                | `database`, `url` |
-| `mongo`     | `container` (required), `url` (required) | Database `<id>` through `docker exec <container> mongosh`, which must connect without credentials.       | `_worker_owner` collection      | `database`, `url` |
-| `redis`     | `url` (required)                         | Key prefix `<id>`; teardown deletes every key matching `<id>*`.                                          | Key `<id>:_worker_owner`        | `prefix`, `url`   |
-| `typesense` | `url` (required), `apiKey` (required)    | Collection prefix `<id>_`; teardown deletes collections and aliases named `<id>_*` through the HTTP API. | Collection `<id>__worker_owner` | `prefix`          |
+| `type`      | Keys                                     | Created on the shared server                                                                                                              | Owner record                    | Values            |
+| ----------- | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- | ----------------- |
+| `postgres`  | `url` (required)                         | Database `<id>`; dropped `WITH (FORCE)`. Postgres 13 or later; the URL's user needs `CREATEDB`.                                           | Database comment                | `database`, `url` |
+| `mongo`     | `container` (required), `url` (required) | Database `<id>` through `docker exec <container> timeout … mongosh`, which must connect without credentials and has 30 seconds to finish. | `_worker_owner` collection      | `database`, `url` |
+| `redis`     | `url` (required)                         | Key prefix `<id>`; teardown deletes every key matching `<id>*`.                                                                           | Key `<id>:_worker_owner`        | `prefix`, `url`   |
+| `typesense` | `url` (required), `apiKey` (required)    | Collection prefix `<id>_`; teardown deletes collections and aliases named `<id>_*` through the HTTP API.                                  | Collection `<id>__worker_owner` | `prefix`          |
 
 - `url` of `postgres` and `mongo` is the server URL as services reach it; `${<resource>.url}` is that URL with the env's database as its path, keeping credentials and query. worker-env itself connects to the URL's database, or `postgres` when it has none.
 - `url` of `redis` is `redis://[[user]:password@]host:port[/db]`; `${<resource>.url}` is that same URL.
@@ -200,10 +205,11 @@ The data of an env is kept from its first switch or `worker down --keep` on. Unt
 | Failed start                                                            | both modes stay; data the failed start created is removed                                                    |
 | [Idle stop](#idle-stop-and-collection)                                  | the mode that was running is removed, the other stays                                                        |
 | `worker up --fakes --fresh`                                             | the fakes are removed, development stays                                                                     |
+| `worker down --fakes`                                                   | the fakes are removed, development stays                                                                     |
 | `worker down`                                                           | both modes are removed                                                                                       |
 | The checkout is moved or deleted, or its `.worker/sets.json` is deleted | both modes are removed by the next `worker up` on this host of a checkout with the same resources and `name` |
 
-Kept data that no env runs on has no time limit: it stays until `--fresh`, `worker down` or the deletion of the checkout removes it, or until its mode runs again and then goes idle. What a server loses on its own is not kept: Redis keys do not survive a restart of a Redis without persistence.
+Kept data that no env runs on has no time limit: it stays until `--fresh`, `worker down`, `worker down --fakes` or the deletion of the checkout removes it, or until its mode runs again and then goes idle. What a server loses on its own is not kept: Redis keys do not survive a restart of a Redis without persistence.
 
 - A mode resumes with its id, ports and origins. When something else took a port meanwhile, the service gets another one, so its origin changes; `.worker/supervisor.log` says so, and data that holds the old origin needs `worker down` or `--fresh`.
 - `setup` runs once, when the data is created. After a change to migrations or seeds, use `worker up --fakes --fresh` for the fakes, and run the step by hand or start over with `worker down` for the development data.
@@ -214,12 +220,12 @@ Kept data that no env runs on has no time limit: it stays until `--fresh`, `work
 
 `worker status --json` tells a caller how to put the env back after using the fakes:
 
-| Before `worker up --fakes`                    | To restore it        |
-| --------------------------------------------- | -------------------- |
-| `status: "running"`, `mode: "development"`    | `worker up`          |
-| `status: "running"`, `mode: "fakes"`          | `worker up --fakes`  |
-| `status: "stopped"`, ids by mode under `kept` | `worker down --keep` |
-| `status: "absent"`, `kept: {}`                | `worker down`        |
+| Before `worker up --fakes`                    | To restore it         |
+| --------------------------------------------- | --------------------- |
+| `status: "running"`, `mode: "development"`    | `worker up`           |
+| `status: "running"`, `mode: "fakes"`          | `worker up --fakes`   |
+| `status: "stopped"`, ids by mode under `kept` | `worker down --keep`  |
+| `status: "absent"`, `kept: {}`                | `worker down --fakes` |
 
 While an env starts or stops, `status` is `starting` or `stopping`: read it again once it settles.
 

@@ -2,10 +2,11 @@ import assert from "node:assert/strict"
 import { hostname } from "node:os"
 import { describe, test } from "node:test"
 import pg from "pg"
-import { capture } from "../src/process.mjs"
+import { capture, isAlive } from "../src/process.mjs"
 import { redisCommand } from "../src/redis.mjs"
 import { ResourceError, provider } from "../src/resources.mjs"
 import { newEnvId } from "../src/state.mjs"
+import { stubDocker } from "../support/docker.mjs"
 
 // Integration tests run against throwaway servers named by these variables and
 // are skipped when they are unset; see the README.
@@ -258,4 +259,39 @@ test("an address tells places for data apart, without credentials", () => {
       .address,
     "h:8108/",
   )
+})
+
+// The last tests here: they put a `docker` of their own first on the PATH.
+describe("a Mongo that does not answer", () => {
+  const PATH = process.env.PATH
+  for (const [what, skip, stall] of [
+    [
+      "ends what runs in the container",
+      process.platform === "darwin" && "macOS has no timeout(1)",
+      (mongo) => mongo.hold("dropDatabase"),
+    ],
+    ["ends a docker that hangs", false, (mongo) => mongo.hang()],
+  ])
+    test(`has a time limit, which ${what}`, { skip }, async () => {
+      const mongo = stubDocker()
+      process.env.PATH = mongo.env.PATH
+      try {
+        stall(mongo)
+        await assert.rejects(
+          provider({
+            type: "mongo",
+            container: "stub",
+            url: "mongodb://h",
+          }).drop(newEnvId(NAME)),
+          /mongosh in stub did not finish within 30 s/,
+        )
+        const left = mongo
+          .calls("dropDatabase")
+          .filter(({ pid }) => isAlive(pid))
+        assert.deepEqual(left, [])
+      } finally {
+        process.env.PATH = PATH
+        mongo.remove()
+      }
+    })
 })
