@@ -231,6 +231,7 @@ export async function up(args) {
   }
   const mode = args.includes("--fakes") ? FAKES : DEVELOPMENT
   const root = findRoot()
+  protectState(root)
   readSets(root)
   if (mode === FAKES) await emptyDeclaredKeys(root)
   const config = await loadConfig(root, mode)
@@ -314,6 +315,7 @@ async function stopAndKeep(root) {
       console.error(KEEP_REFUSED)
       return 1
     }
+    protectState(root)
   }
   await stopLocalOrphans(root)
   console.log(
