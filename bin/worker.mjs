@@ -8,8 +8,11 @@ const commands = { up, down, status, init, verify }
 const usage = `Usage: worker <command>
 
 Commands:
-  up              install, start the env in the background and print its URLs
-  down            stop the env of this checkout
+  up [--fakes [--fresh]]
+                  install, start the env in the background and print its URLs;
+                  with --fakes, every paid service is fake and the data is apart,
+                  and --fresh empties that data first
+  down            stop the env of this checkout and remove its data
   status [--json] print the env of this checkout; exit 1 when none runs
   init [--check]  write .claude/rules/worker-env.md; with --check, exit 1 when it differs
   verify [--wait SECONDS] -- COMMAND [ARG...]

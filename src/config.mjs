@@ -2,6 +2,7 @@ import { existsSync, realpathSync } from "node:fs"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { RESOURCE_TYPES } from "./resources.mjs"
+import { FAKES } from "./sets.mjs"
 
 export const CONFIG_FILE = "worker.config.mjs"
 
@@ -10,6 +11,7 @@ const NAME_PATTERN = /^[a-z][a-z0-9-]*$/
 // both capped at 63 characters.
 const NAME_MAX_LENGTH = 43
 const SERVICE_PATTERN = /^[a-z][a-z0-9-]*$/
+const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
 const VARIABLE_PATTERN = /\$\{([^}]*)\}/g
 const GLOBAL_VARIABLES = ["id", "name", "root", "host"]
 const SERVICE_VARIABLES = ["port", "url", "origin"]
@@ -19,13 +21,14 @@ const TOP_LEVEL_KEYS = [
   "setup",
   "resources",
   "stack",
+  "paidServices",
   "services",
   "startTimeoutMs",
   "idleTimeoutMs",
 ]
 export const IDLE_TIMEOUT_VARIABLE = "WORKER_ENV_IDLE_TIMEOUT_MS"
 const STEP_KEYS = ["command", "args", "cwd", "env"]
-const SERVICE_KEYS = [...STEP_KEYS, "health", "browser"]
+const SERVICE_KEYS = [...STEP_KEYS, "health", "browser", "fakesOnly"]
 
 export class ConfigError extends Error {}
 
@@ -140,6 +143,26 @@ function checkResources(resources, services) {
   )
 }
 
+function checkPaidServices(paidServices) {
+  if (paidServices === undefined) return {}
+  if (!isObject(paidServices)) fail("paidServices", "must be an object")
+  for (const [name, paid] of Object.entries(paidServices)) {
+    const path = `paidServices.${name}`
+    if (!SERVICE_PATTERN.test(name))
+      fail(path, `name must match ${SERVICE_PATTERN}`)
+    if (!isObject(paid)) fail(path, "must be an object")
+    checkKeys(paid, ["key", "fake"], path)
+    if (typeof paid.key !== "string" || !ENV_NAME_PATTERN.test(paid.key))
+      fail(`${path}.key`, "must be the name of an environment variable")
+    if (
+      !isObject(paid.fake) ||
+      !Object.values(paid.fake).every((value) => typeof value === "string")
+    )
+      fail(`${path}.fake`, "must map names to strings")
+  }
+  return paidServices
+}
+
 const STACK_KEYS = ["compose", "project", "ref"]
 const PROJECT_PATTERN = /^[a-z0-9][a-z0-9_-]*$/
 
@@ -190,16 +213,25 @@ export function validateConfig(config) {
       fail(`${path}.health`, "must be a path starting with /")
     if (service.browser !== undefined && typeof service.browser !== "boolean")
       fail(`${path}.browser`, "must be a boolean")
-    const { browser, health: _, ...step } = service
+    if (
+      service.fakesOnly !== undefined &&
+      typeof service.fakesOnly !== "boolean"
+    )
+      fail(`${path}.fakesOnly`, "must be a boolean")
+    const { browser, fakesOnly, health: _, ...step } = service
     services[name] = {
       ...checkStep(step, path),
       health,
       browser: browser ?? false,
+      fakesOnly: fakesOnly ?? false,
     }
   }
+  if (Object.values(services).every((service) => service.fakesOnly))
+    fail("services", "must declare at least one service without fakesOnly")
 
   const resources = checkResources(config.resources, services)
   const stack = checkStack(config.stack, config.name)
+  const paidServices = checkPaidServices(config.paidServices)
 
   const shared = new Set([
     ...GLOBAL_VARIABLES,
@@ -218,6 +250,17 @@ export function validateConfig(config) {
       `services.${name}`,
     )
 
+  // A fake also runs without `--fakes`, when the key is missing.
+  const alwaysServed = new Set(
+    [...shared].filter((name) => !services[name.split(".")[0]]?.fakesOnly),
+  )
+  for (const [name, { fake }] of Object.entries(paidServices))
+    checkVariables(
+      Object.values(fake),
+      alwaysServed,
+      `paidServices.${name}.fake`,
+    )
+
   const install = checkSteps(config.install, "install")
   checkVariables(install.flatMap(stepStrings), new Set(["root"]), "install")
   const setup = checkSteps(config.setup, "setup")
@@ -229,6 +272,7 @@ export function validateConfig(config) {
     setup,
     resources,
     stack,
+    paidServices,
     services,
     startTimeoutMs,
     idleTimeoutMs,
@@ -244,6 +288,28 @@ export function idleTimeoutMs(config, env = process.env) {
       `${IDLE_TIMEOUT_VARIABLE} must be a positive integer, got ${JSON.stringify(override)}`,
     )
   return value
+}
+
+// The paid services of a mode, by name: `real` when the machine has the key.
+export const paidServiceStates = ({ paidServices }, mode, env = process.env) =>
+  Object.fromEntries(
+    Object.entries(paidServices).map(([name, { key }]) => [
+      name,
+      { key, state: mode !== FAKES && env[key]?.trim() ? "real" : "fake" },
+    ]),
+  )
+
+// What setup steps and services get in place of the keys of faked services. A
+// key is set to nothing rather than left out: an app that reads its own `.env`
+// file would otherwise find a real key there.
+export function fakeEnv({ paidServices }, states) {
+  const faked = Object.entries(paidServices).filter(
+    ([name]) => states[name].state === "fake",
+  )
+  return Object.assign(
+    Object.fromEntries(faked.map(([, { key }]) => [key, ""])),
+    ...faked.map(([, { fake }]) => fake),
+  )
 }
 
 export function interpolate(text, values) {

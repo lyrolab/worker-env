@@ -1,18 +1,24 @@
 // Collects envs whose supervisor died without tearing down (kill -9, reboot,
 // deleted checkout). An env id is collected only when every owner recorded on
 // its resources names a dead supervisor on this host: live envs, envs of other
-// hosts and resources without a readable owner (a supervisor still starting)
-// stay. Orphaned services are stopped before their resources are dropped, or
+// hosts, resources without a readable owner (a supervisor still starting) and
+// the data a switched checkout still names stay. Orphaned services are stopped before their resources are dropped, or
 // they would keep writing after the drop.
 import { hostname } from "node:os"
 import { killGroups, leadsGroupIn } from "./process.mjs"
 import { provider } from "./resources.mjs"
+import { keepsSet } from "./sets.mjs"
 import { isSupervisor, readRuntime } from "./state.mjs"
 
 const DONE = ["stopped", "failed"]
 
 // `records` are `{ resource, id, owner }` from every provider's `list`.
-export function planCollection({ records, host, isLive }) {
+export function planCollection({
+  records,
+  host,
+  isLive,
+  isKept = () => false,
+}) {
   const envs = new Map()
   for (const { resource, id, owner } of records) {
     const env = envs.get(id) ?? { id, resources: [], owners: [] }
@@ -20,16 +26,21 @@ export function planCollection({ records, host, isLive }) {
     if (owner) env.owners.push(owner)
     envs.set(id, env)
   }
-  const dead = (owner) =>
+  const pidOf = ({ pid, heldBy }) => pid ?? heldBy
+  const dead = (owner, id) =>
     owner.host === host &&
-    Number.isInteger(owner.pid) &&
+    Number.isInteger(pidOf(owner)) &&
     typeof owner.root === "string" &&
-    !isLive(owner.pid, owner.root)
+    !isLive(pidOf(owner), owner.root) &&
+    !isKept(owner, id)
   return [...envs.values()]
-    .filter(({ owners }) => owners.length && owners.every(dead))
+    .filter(
+      ({ id, owners }) =>
+        owners.length && owners.every((owner) => dead(owner, id)),
+    )
     .map(({ id, resources, owners }) => ({
       id,
-      pid: owners[0].pid,
+      pid: pidOf(owners[0]),
       resources,
       groups: [
         ...new Map(
@@ -77,6 +88,7 @@ export async function collectDeadEnvs(root, config, log = console.log) {
     records,
     host: hostname(),
     isLive: isSupervisor,
+    isKept: keepsSet,
   })
 
   const groups = [

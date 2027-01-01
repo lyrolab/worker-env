@@ -1,70 +1,29 @@
 import assert from "node:assert/strict"
-import { spawn } from "node:child_process"
-import {
-  cpSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-} from "node:fs"
-import { hostname, tmpdir } from "node:os"
+import { readFileSync } from "node:fs"
+import { hostname } from "node:os"
 import { join } from "node:path"
 import { after, describe, test } from "node:test"
-import { fileURLToPath } from "node:url"
 import { isAlive, sleep } from "../src/process.mjs"
 import pg from "pg"
 import { redisCommand, scanKeys } from "../src/redis.mjs"
 import { provider } from "../src/resources.mjs"
+import {
+  checkout,
+  removeCheckouts,
+  runtime,
+  servicePids,
+  waitFor,
+  worker,
+} from "../support/checkouts.mjs"
 
-const bin = fileURLToPath(new URL("../bin/worker.mjs", import.meta.url))
-const fixture = fileURLToPath(new URL("../fixture", import.meta.url))
 const ORIGIN = /http:\/\/my-app-worker-([0-9a-f]{12})\.my-app\.localhost:\d+/
 const envId = (hex) => `my-app_worker_${hex}`
 
-const checkouts = []
 const {
   WORKER_ENV_TEST_POSTGRES_URL: POSTGRES,
   WORKER_ENV_TEST_REDIS_URL: REDIS,
 } = process.env
 const IDLE = { WORKER_ENV_IDLE_TIMEOUT_MS: "1500" }
-
-function checkout() {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "worker-env-test-")))
-  cpSync(fixture, dir, {
-    recursive: true,
-    filter: (path) => !path.includes(".worker"),
-  })
-  checkouts.push(dir)
-  return dir
-}
-
-function worker(cwd, args, env = {}) {
-  return new Promise((done) => {
-    const child = spawn(process.execPath, [bin, ...args], {
-      cwd,
-      env: { ...process.env, ...env },
-    })
-    let stdout = ""
-    let stderr = ""
-    child.stdout.on("data", (chunk) => (stdout += chunk))
-    child.stderr.on("data", (chunk) => (stderr += chunk))
-    child.once("close", (code) => done({ code, stdout, stderr }))
-  })
-}
-
-const runtime = (dir) =>
-  JSON.parse(readFileSync(join(dir, ".worker", "runtime.json"), "utf8"))
-
-const servicePids = (dir) =>
-  Object.values(runtime(dir).services).map((service) => service.pid)
-
-async function waitFor(condition, timeoutMs = 20_000) {
-  const deadline = Date.now() + timeoutMs
-  while (!condition()) {
-    if (Date.now() > deadline) throw new Error("timed out")
-    await sleep(100)
-  }
-}
 
 async function getJson(url) {
   const response = await fetch(url)
@@ -107,10 +66,7 @@ const openWebSocket = (origin) =>
     socket.onerror = () => reject(new Error(`WebSocket to ${origin} failed`))
   })
 
-after(async () => {
-  await Promise.all(checkouts.map((dir) => worker(dir, ["down"])))
-  for (const dir of checkouts) rmSync(dir, { recursive: true, force: true })
-})
+after(() => removeCheckouts())
 
 describe("worker up", () => {
   test("starts a healthy env, is idempotent, and stops on down", async () => {

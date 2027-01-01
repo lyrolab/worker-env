@@ -298,6 +298,7 @@ function typesense({ url, apiKey }) {
 
 // `keys` maps each option to its default; `undefined` marks it required.
 // `values` are the names a resource exposes as `${<resource>.<value>}`.
+// `volatile` data may be lost when its server restarts.
 export const RESOURCE_TYPES = {
   postgres: {
     keys: { url: undefined },
@@ -312,6 +313,7 @@ export const RESOURCE_TYPES = {
   redis: {
     keys: { url: undefined },
     values: ["prefix", "url"],
+    volatile: true,
     create: redis,
   },
   typesense: {

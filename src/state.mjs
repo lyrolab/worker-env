@@ -40,12 +40,15 @@ const runtimeFile = (root) => join(root, ".worker", "runtime.json")
 
 export const readRuntime = (root) => readJson(runtimeFile(root))
 
-// `up` and `status` poll this file, so it is replaced atomically, never seen half written.
-export function writeRuntime(root, runtime) {
-  const file = runtimeFile(root)
-  writeFileSync(`${file}.tmp`, `${JSON.stringify(runtime, null, 2)}\n`)
+// Other processes read these files at any time, so they are replaced atomically,
+// never seen half written.
+export function writeJson(file, value) {
+  writeFileSync(`${file}.tmp`, `${JSON.stringify(value, null, 2)}\n`)
   renameSync(`${file}.tmp`, file)
 }
+
+export const writeRuntime = (root, runtime) =>
+  writeJson(runtimeFile(root), runtime)
 
 const lockDir = (root) => join(root, ".worker", "dev.lock")
 

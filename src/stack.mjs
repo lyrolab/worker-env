@@ -517,19 +517,29 @@ export function driftedServices(dir, stack) {
     .map(([service]) => service)
 }
 
+const inCi = ({ CI }) => Boolean(CI) && !["0", "false"].includes(CI)
+
+// A CI machine holds one checkout and may have no right to clone its remote.
+function stackSource(root, stack, env, log) {
+  if (inCi(env)) return { dir: root, stack: { ...stack, ref: "this checkout" } }
+  const dir = stackDir(stack.project, env)
+  const sha = syncStack(root, dir, stack.ref, log)
+  return { dir, stack, version: ` (${sha.slice(0, 9)})` }
+}
+
 // Starts the services nobody serves, in this user's daemon. It never starts a
 // copy of a service whose data lives in another user's daemon, and never
 // recreates a running container: either would lose data for every env.
 export async function ensureStack({
   root,
-  stack,
+  stack: configured,
   log = console.log,
   env = process.env,
 }) {
-  const dir = stackDir(stack.project, env)
-  const owners = ownersDir(stack.project, env)
-  return withStackLock(`${dir}.lock`, async () => {
-    const sha = syncStack(root, dir, stack.ref, log)
+  const { project } = configured
+  const owners = ownersDir(project, env)
+  return withStackLock(`${stackDir(project, env)}.lock`, async () => {
+    const { dir, stack, version = "" } = stackSource(root, configured, env, log)
     const { down, served, portless, definitions } = await inspectStack(
       dir,
       stack,
@@ -551,9 +561,7 @@ export async function ensureStack({
           `Shared ${away.join(", ")} of ${stack.project} are down. They last ran in the Docker daemon of ${users}, which holds their data and which you cannot reach. Ask ${users} to run \`worker up\`, or set WORKER_ENV_STACK_TAKEOVER=1 to start new, empty ones in your own daemon.`,
         )
       }
-      log(
-        `Starting shared ${down.join(", ")} from ${stack.ref} (${sha.slice(0, 9)})`,
-      )
+      log(`Starting shared ${down.join(", ")} from ${stack.ref}${version}`)
       try {
         await startServices(dir, stack, definitions, down, portless, (name) => {
           if (!portless.includes(name))

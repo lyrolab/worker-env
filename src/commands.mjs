@@ -1,10 +1,11 @@
-import { spawn } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { closeSync, openSync, readFileSync, realpathSync } from "node:fs"
 import { join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
 import { collectDeadEnvs } from "./collect.mjs"
 import { findRoot, loadConfig, resolveStep } from "./config.mjs"
 import { isAlive, killGroups, runStep, sleep } from "./process.mjs"
+import { DEVELOPMENT, FAKES, readSets } from "./sets.mjs"
 import { StackError, ensureStack } from "./stack.mjs"
 import {
   LOCK_HELD_EXIT_CODE,
@@ -46,6 +47,19 @@ function idleLine(runtime) {
   return [`Idle; it stops in ${duration(remaining)} unless a connection opens.`]
 }
 
+function paidLines(runtime) {
+  const paid = Object.entries(runtime.paidServices ?? {})
+  const width = Math.max(0, ...paid.map(([name]) => name.length))
+  const reason = ({ key, state }) => {
+    if (state === "real") return `${key} is set`
+    return runtime.mode === FAKES ? "--fakes" : `${key} is not set`
+  }
+  return paid.map(
+    ([name, service]) =>
+      `  paid service ${name.padEnd(width)}  ${service.state}   (${reason(service)})`,
+  )
+}
+
 function describe(runtime, root) {
   const services = Object.entries(runtime.services ?? {})
   const width = Math.max(0, ...services.map(([name]) => name.length))
@@ -55,8 +69,9 @@ function describe(runtime, root) {
   )
   const logs = relative(process.cwd(), join(root, ".worker")) || "."
   return [
-    `Worker env ${runtime.id} is ${runtime.status} (supervisor pid ${runtime.pid}).`,
+    `Worker env ${runtime.id} is ${runtime.status}${runtime.mode === FAKES ? " with fakes" : ""} (supervisor pid ${runtime.pid}).`,
     ...lines,
+    ...paidLines(runtime),
     ...idleLine(runtime),
     `Logs in ${logs}/<service>.log, state in ${logs}/runtime.json. Stop it with \`worker down\`.`,
   ].join("\n")
@@ -99,6 +114,10 @@ function report(runtime, root) {
   const supervisorLog = tail(join(root, ".worker", "supervisor.log"))
   if (supervisorLog)
     console.error(`\n.worker/supervisor.log:\n${supervisorLog}`)
+  if (readSets(root)?.[DEVELOPMENT]?.ready)
+    console.error(
+      "\nThe development data is kept: `worker up` resumes it, `worker down` removes it.",
+    )
   return 1
 }
 
@@ -129,9 +148,9 @@ async function install(root, config, state) {
   return true
 }
 
-function startSupervisor(root, state) {
+function startSupervisor(root, state, args) {
   const log = openSync(join(state, "supervisor.log"), "w")
-  const child = spawn(process.execPath, [supervisorPath, root], {
+  const child = spawn(process.execPath, [supervisorPath, root, ...args], {
     cwd: root,
     detached: true,
     stdio: ["ignore", log, log],
@@ -143,54 +162,95 @@ function startSupervisor(root, state) {
   return { pid: child.pid, exitCode: () => exitCode }
 }
 
-export async function up() {
-  const root = findRoot()
-  const config = await loadConfig(root)
-  const state = stateDir(root)
-
-  const running = await existingEnv(root)
-  if (running) {
-    console.log(`Already running.\n${describe(running, root)}`)
-    return 0
+// Stops the services of a live env and keeps its data. Returns whether the
+// other mode may start.
+async function handOver(root, { pid, mode, switchError }) {
+  if (!mode) {
+    console.error(
+      "An older version of worker-env started this env and cannot switch it. Run `worker down` first; that removes its data.",
+    )
+    return false
   }
+  console.log(`Stopping the ${mode} services; their data stays`)
+  if (liveSupervisor(root) === pid) process.kill(pid, "SIGUSR2")
+  const deadline = Date.now() + 60_000
+  while (isAlive(pid)) {
+    const runtime = readRuntime(root)
+    const refused = runtime?.pid === pid ? runtime.switchError : undefined
+    if (refused && refused.at !== switchError?.at) {
+      console.error(
+        `Could not switch, the env still runs as before: ${refused.message}`,
+      )
+      return false
+    }
+    if (Date.now() > deadline) {
+      console.error(`Supervisor ${pid} did not stop in time`)
+      return false
+    }
+    await sleep(100)
+  }
+  return true
+}
 
+async function prepare(root, config, state) {
   if (config.stack)
     try {
       await ensureStack({ root, stack: config.stack })
     } catch (error) {
       if (!(error instanceof StackError)) throw error
       console.error(error.message)
-      return 1
+      return false
     }
-
   await collectDeadEnvs(root, config)
-
-  if (!(await install(root, config, state))) return 1
-
-  console.log(`Starting ${config.name} worker env`)
-  const supervisor = startSupervisor(root, state)
-  const runtime = await waitForSupervisor(
-    root,
-    supervisor.pid,
-    () => supervisor.exitCode() !== undefined,
-  )
-  if (supervisor.exitCode() === LOCK_HELD_EXIT_CODE) {
-    const other = await existingEnv(root)
-    if (other) {
-      console.log(`Already running.\n${describe(other, root)}`)
-      return 0
-    }
-  }
-  return report(runtime, root)
+  return install(root, config, state)
 }
 
-export async function down() {
-  const root = findRoot()
-  const pid = liveSupervisor(root)
-  if (!pid) {
-    console.log(`No worker env runs in ${root}`)
-    return 0
+export async function up(args) {
+  const unknown = args.filter((arg) => !["--fakes", "--fresh"].includes(arg))
+  if (unknown.length) {
+    console.error(`Unknown option ${unknown.join(" ")}`)
+    return 1
   }
+  const fresh = args.includes("--fresh")
+  if (fresh && !args.includes("--fakes")) {
+    console.error("--fresh empties the data of the fakes: use it with --fakes")
+    return 1
+  }
+  const mode = args.includes("--fakes") ? FAKES : DEVELOPMENT
+  const root = findRoot()
+  const config = await loadConfig(root)
+  const state = stateDir(root)
+
+  let prepared = false
+  for (;;) {
+    const running = await existingEnv(root)
+    if (running && !fresh && (running.mode ?? DEVELOPMENT) === mode) {
+      console.log(`Already running.\n${describe(running, root)}`)
+      return 0
+    }
+    if (running && !(await handOver(root, running))) return 1
+    if (!prepared && !(await prepare(root, config, state))) return 1
+    prepared = true
+
+    console.log(
+      `Starting ${config.name} worker env${mode === FAKES ? " with fakes" : ""}`,
+    )
+    const supervisor = startSupervisor(root, state, [
+      mode,
+      ...(fresh ? ["fresh"] : []),
+    ])
+    const runtime = await waitForSupervisor(
+      root,
+      supervisor.pid,
+      () => supervisor.exitCode() !== undefined,
+    )
+    if (supervisor.exitCode() !== LOCK_HELD_EXIT_CODE)
+      return report(runtime, root)
+    await sleep(200)
+  }
+}
+
+async function stopEnv(root, pid) {
   const { id } = readRuntime(root) ?? {}
   process.kill(pid, "SIGTERM")
   const deadline = Date.now() + 30_000
@@ -206,7 +266,33 @@ export async function down() {
     )
   }
   console.log(`Worker env ${id} stopped`)
-  return 0
+}
+
+export async function down() {
+  const root = findRoot()
+  for (;;) {
+    const pid = liveSupervisor(root)
+    if (pid) await stopEnv(root, pid)
+    const sets = readSets(root)
+    if (!sets) {
+      if (!pid) console.log(`No worker env runs in ${root}`)
+      return 0
+    }
+    const { status } = spawnSync(
+      process.execPath,
+      [supervisorPath, root, "remove"],
+      { cwd: root, stdio: "inherit" },
+    )
+    if (status === LOCK_HELD_EXIT_CODE) continue
+    if (status !== 0) {
+      console.error(
+        "Some data could not be removed; run `worker down` again to retry",
+      )
+      return 1
+    }
+    console.log(`Removed the data of ${Object.keys(sets).join(" and ")}`)
+    return 0
+  }
 }
 
 export async function status(args) {
