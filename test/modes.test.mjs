@@ -19,7 +19,7 @@ import { passThrough } from "../src/passthrough.mjs"
 import { capture, freePort, isAlive, sleep } from "../src/process.mjs"
 import { redisCommand, scanKeys } from "../src/redis.mjs"
 import { provider } from "../src/resources.mjs"
-import { readSets } from "../src/sets.mjs"
+import { readSets, writeSets } from "../src/sets.mjs"
 import {
   handOverRequest,
   liveSupervisor,
@@ -143,6 +143,24 @@ describe("worker up with paid services", { concurrency: true }, () => {
       .split("\n")
       .map((line) => line.split(" ")[0])
     assert.deepEqual(ids, [development.id, fakes.id])
+  })
+
+  test("a saved port that is free is kept", async () => {
+    const dir = checkout()
+    await ok(worker(dir, ["up"], MODES))
+    await ok(worker(dir, ["down", "--keep"], MODES))
+    // Ports the system gives nobody else, so they are free for certain.
+    const { development } = readSets(dir)
+    for (const name of Object.keys(development.ports))
+      development.ports[name] = await freePort()
+    writeSets(dir, { development })
+    for (const start of ["first", "second"]) {
+      await ok(worker(dir, ["up"], MODES))
+      for (const [name, { port }] of Object.entries(runtime(dir).services))
+        assert.equal(port, development.ports[name], `${name}, ${start} start`)
+      await ok(worker(dir, ["down", "--keep"], MODES))
+      assert.deepEqual(readSets(dir).development.ports, development.ports)
+    }
   })
 
   test("a config without paid services has fakes of its own too", async () => {

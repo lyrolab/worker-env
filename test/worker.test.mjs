@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
+import { randomInt } from "node:crypto"
 import { once } from "node:events"
 import { readFileSync, writeFileSync } from "node:fs"
-import { createServer } from "node:net"
+import { connect, createServer } from "node:net"
 import { hostname } from "node:os"
 import { join } from "node:path"
 import { after, describe, test } from "node:test"
@@ -77,6 +78,51 @@ test("no other supervisor gets a private port between its release and the servic
   await release()
   await assert.rejects(heldPort(pair), /No free port/)
 })
+
+// What a server on `port` says to a local client, undefined when none listens.
+const greeting = (port) =>
+  new Promise((done) => {
+    let text = ""
+    connect(port, "127.0.0.1")
+      .setEncoding("utf8")
+      .on("data", (chunk) => (text += chunk))
+      .once("end", () => done(text))
+      .once("error", () => done(undefined))
+  })
+
+async function unusedPair() {
+  for (;;) {
+    const from = 24_000 + 2 * randomInt(4_000)
+    const greetings = [await greeting(from), await greeting(from + 1)]
+    if (greetings.every((text) => text === undefined)) return from
+  }
+}
+
+// macOS lets a server listen on 127.0.0.1 at a port that another one serves on
+// every address, and then sends it the local clients of the other.
+for (const address of ["0.0.0.0", "::"])
+  for (const [which, offset] of [
+    ["private port", 0],
+    ["port next to it", 1],
+  ])
+    test(`a program on ${address} keeps its clients when it has the ${which}`, async () => {
+      const from = await unusedPair()
+      const pair = { from, to: from + 2 }
+      const program = createServer((client) => client.end("the program"))
+      program.listen(from + offset, address)
+      await once(program, "listening")
+      const held = await heldPort(pair).catch(() => undefined)
+      const heard = await greeting(from + offset)
+      await held?.release()
+      program.close()
+      await once(program, "close")
+      assert.equal(heard, "the program")
+      assert.equal(held, undefined, "the pair is skipped")
+
+      const free = await heldPort(pair)
+      await free.release()
+      assert.equal(free.port, from, "only the program made it skip the pair")
+    })
 
 test("the system never hands out a private port", async () => {
   const { port, release } = await heldPort()
