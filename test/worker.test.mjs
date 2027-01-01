@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
+import { readFileSync, writeFileSync } from "node:fs"
 import { hostname } from "node:os"
 import { join } from "node:path"
 import { after, describe, test } from "node:test"
@@ -69,6 +69,38 @@ const openWebSocket = (origin) =>
 after(() => removeCheckouts())
 
 describe("worker up", () => {
+  test("nothing can take a service's private port during setup", async () => {
+    const dir = checkout()
+    writeFileSync(
+      join(dir, "take-port.mjs"),
+      `import { readFileSync } from "node:fs"
+import { createServer } from "node:net"
+const { services } = JSON.parse(readFileSync(".worker/runtime.json", "utf8"))
+createServer()
+  .once("error", ({ code }) => process.exit(code === "EADDRINUSE" ? 0 : 1))
+  .listen(services.api.privatePort, "127.0.0.1", () => process.exit(1))
+`,
+    )
+    writeFileSync(
+      join(dir, "worker.config.mjs"),
+      `export default {
+  name: "my-app",
+  setup: [{ command: process.execPath, args: ["take-port.mjs"] }],
+  services: {
+    api: {
+      command: process.execPath,
+      args: ["server.mjs"],
+      env: { PORT: "\${port}" },
+      health: "/health",
+    },
+  },
+}
+`,
+    )
+    const { code, stderr } = await worker(dir, ["up"])
+    assert.equal(code, 0, stderr)
+  })
+
   test("starts a healthy env, is idempotent, and stops on down", async () => {
     const dir = checkout()
 
@@ -223,7 +255,7 @@ describe("worker up with resources", () => {
       )
       assert.deepEqual(record.owner, {
         host: hostname(),
-        pid: env.pid,
+        supervisor: env.pid,
         root: dir,
         groups: servicePids(dir),
       })

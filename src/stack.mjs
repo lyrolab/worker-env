@@ -20,13 +20,13 @@ import { VerifyError, acquire, cacheDir } from "./verify.mjs"
 
 export class StackError extends Error {}
 
-const GIT_ENV = {
+const gitEnv = () => ({
   ...process.env,
   GIT_TERMINAL_PROMPT: "0",
   GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? "ssh -o BatchMode=yes",
-}
+})
 const git = (cwd, args) =>
-  capture("git", ["-C", cwd, ...args], { env: GIT_ENV, stdio: "pipe" })
+  capture("git", ["-C", cwd, ...args], { env: gitEnv(), stdio: "pipe" })
 
 export const stackDir = (project, env = process.env) =>
   join(cacheDir(env), "stacks", project)
@@ -105,7 +105,7 @@ export function syncStack(root, dir, ref, log = console.log) {
     const cloned = capture(
       "git",
       ["clone", "--quiet", "--no-checkout", url, dir],
-      { env: GIT_ENV, stdio: "pipe" },
+      { env: gitEnv(), stdio: "pipe" },
     )
     if (!cloned.ok)
       throw new StackError(
@@ -521,10 +521,12 @@ const inCi = ({ CI }) => Boolean(CI) && !["0", "false"].includes(CI)
 
 // A CI machine holds one checkout and may have no right to clone its remote.
 function stackSource(root, stack, env, log) {
-  if (inCi(env)) return { dir: root, stack: { ...stack, ref: "this checkout" } }
+  if (inCi(env) && !stack.ref)
+    return { dir: root, stack: { ...stack, ref: "this checkout" } }
+  const ref = stack.ref ?? "origin/main"
   const dir = stackDir(stack.project, env)
-  const sha = syncStack(root, dir, stack.ref, log)
-  return { dir, stack, version: ` (${sha.slice(0, 9)})` }
+  const sha = syncStack(root, dir, ref, log)
+  return { dir, stack: { ...stack, ref }, version: ` (${sha.slice(0, 9)})` }
 }
 
 // Starts the services nobody serves, in this user's daemon. It never starts a

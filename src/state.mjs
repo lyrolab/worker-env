@@ -14,6 +14,8 @@ import { commandLine, isAlive } from "./process.mjs"
 
 export const SUPERVISOR_SCRIPT = "supervisor.mjs"
 export const LOCK_HELD_EXIT_CODE = 3
+// What may follow the root, so that `/app` is not taken for `/app-2`.
+const SUPERVISOR_ARGS = /^( (development|fakes|remove)( fresh)?)?$/
 
 export const newEnvId = (name) =>
   `${name}_worker_${randomBytes(6).toString("hex")}`
@@ -50,6 +52,18 @@ export function writeJson(file, value) {
 export const writeRuntime = (root, runtime) =>
   writeJson(runtimeFile(root), runtime)
 
+// Names the supervisor asked to stop and keep its data. It is written before
+// the signal, so another command sees the request whatever happens to this one.
+const handOverFile = (root) => join(root, ".worker", "hand-over.json")
+
+export const handOverRequest = (root) => readJson(handOverFile(root))?.pid
+
+export const requestHandOver = (root, pid) =>
+  writeJson(handOverFile(root), { pid })
+
+export const withdrawHandOver = (root) =>
+  rmSync(handOverFile(root), { force: true })
+
 const lockDir = (root) => join(root, ".worker", "dev.lock")
 
 export const readLockOwner = (root) => readJson(join(lockDir(root), "owner"))
@@ -71,7 +85,8 @@ export function isSupervisor(pid, root) {
   if (!isAlive(pid)) return false
   const command = commandLine(pid)
   if (command === "") return ofAnotherUser(pid)
-  return command.includes(SUPERVISOR_SCRIPT) && command.includes(root)
+  const [, args] = command.split(`${SUPERVISOR_SCRIPT} ${root}`)
+  return args !== undefined && SUPERVISOR_ARGS.test(args)
 }
 
 // Between mkdir and writing the owner file the lock has no owner yet; a fresh

@@ -1,13 +1,14 @@
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
+import { once } from "node:events"
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
 import { planCollection } from "../src/collect.mjs"
 import { leadsGroupIn, sleep } from "../src/process.mjs"
-import { heldOwner, keepsSet, writeSets } from "../src/sets.mjs"
-import { stateDir } from "../src/state.mjs"
+import { keepsSet, writeSets } from "../src/sets.mjs"
+import { isSupervisor, stateDir } from "../src/state.mjs"
 
 const HOST = "this-host"
 const DEAD = 101
@@ -86,41 +87,53 @@ test("keeps an env when one of its owner records names a live supervisor", () =>
   assert.deepEqual(plan, [])
 })
 
-test("keeps held data while its checkout names it, and collects it after", () => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "worker-env-held-")))
+test("leaves kept data to its checkout, and collects it after", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "worker-env-kept-")))
   const id = "app_worker_000000000007"
-  const plan = (held) =>
+  const plan = () =>
     planCollection({
       host: HOST,
       isLive,
       isKept: keepsSet,
-      records: [{ resource: "db", id, owner: held }],
+      records: [
+        {
+          resource: "db",
+          id,
+          owner: { host: HOST, supervisor: DEAD, root, groups: [] },
+        },
+      ],
     }).map((env) => env.id)
-  const held = heldOwner(owner(DEAD, { root }))
   try {
     stateDir(root)
+    assert.deepEqual(plan(), [id], "never kept")
     writeSets(root, { development: { id, ready: true } })
-    assert.deepEqual(plan(held), [])
-    assert.deepEqual(
-      plan(owner(DEAD, { root })),
-      [],
-      "a switch killed before it reached every owner record",
-    )
+    assert.deepEqual(plan(), [])
 
     writeFileSync(join(root, ".worker", "sets.json"), "unreadable")
-    assert.deepEqual(plan(held), [], "what cannot be read is kept")
+    assert.deepEqual(plan(), [], "what cannot be read is kept")
 
     writeSets(root, { development: { id: "app_worker_000000000008" } })
-    assert.deepEqual(plan(held), [id], "no longer named")
+    assert.deepEqual(plan(), [id], "no longer named")
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
-  assert.deepEqual(plan(held), [id], "a deleted checkout")
-  assert.equal(
-    "pid" in held,
-    false,
-    "versions without sets collect only records with a pid",
-  )
+  assert.deepEqual(plan(), [id], "a deleted checkout")
+})
+
+test("a supervisor belongs to its checkout only, not to one whose path it starts with", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "worker-env-owner-")))
+  const script = join(root, "supervisor.mjs")
+  writeFileSync(script, "setInterval(() => {}, 1000)")
+  const child = spawn(process.execPath, [script, `${root}-2`, "fakes"])
+  try {
+    await once(child, "spawn")
+    await sleep(100)
+    assert.equal(isSupervisor(child.pid, `${root}-2`), true)
+    assert.equal(isSupervisor(child.pid, root), false)
+  } finally {
+    child.kill("SIGKILL")
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test("a process group counts as the checkout's only while its leader runs from it", async () => {

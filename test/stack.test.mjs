@@ -178,6 +178,24 @@ describe("syncStack", () => {
   })
 })
 
+test("an explicit ref defines the stack in CI too", async () => {
+  const { origin, clone } = repos()
+  git(origin, "checkout", "-q", "-b", "release")
+  const released = commit(origin, { "compose.yml": "released\n" })
+  const env = { CI: "true", XDG_CACHE_HOME: tempDir() }
+  // "released" is no compose file: nothing starts, with or without Docker.
+  const start = (stack) =>
+    ensureStack({ root: clone, stack, env, log: () => {} }).catch(() => {})
+  await start({
+    compose: "compose.yml",
+    project: "named",
+    ref: "origin/release",
+  })
+  assert.equal(git(stackDir("named", env), "rev-parse", "HEAD"), released)
+  await start({ compose: "compose.yml", project: "unnamed" })
+  assert.ok(!existsSync(stackDir("unnamed", env)), "the checkout is used")
+})
+
 describe("withStackLock", () => {
   test("runs one holder at a time and releases on failure", async () => {
     const lock = join(tempDir(), "stacks", "my-app.lock")

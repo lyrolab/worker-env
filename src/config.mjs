@@ -1,6 +1,7 @@
+import { fork } from "node:child_process"
 import { existsSync, realpathSync } from "node:fs"
 import { dirname, isAbsolute, join, resolve } from "node:path"
-import { pathToFileURL } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { RESOURCE_TYPES } from "./resources.mjs"
 import { FAKES } from "./sets.mjs"
 
@@ -43,9 +44,38 @@ export function findRoot(from = process.cwd()) {
   }
 }
 
-export async function loadConfig(root) {
+export async function loadConfig(root, mode) {
   const module = await import(pathToFileURL(join(root, CONFIG_FILE)).href)
-  return validateConfig(module.default)
+  const config = validateConfig(module.default)
+  if (mode === FAKES)
+    for (const [name, { key }] of Object.entries(config.paidServices))
+      if (process.env[key])
+        fail(
+          `paidServices.${name}.key`,
+          `${key} got a value while the config loaded, which --fakes forbids; load it with process.loadEnvFile, which leaves a variable that is set alone`,
+        )
+  return config
+}
+
+// Empties the declared keys in this process, before anything reads them or
+// inherits them. Emptied rather than deleted, or `process.loadEnvFile` in the
+// config would bring them back.
+export async function emptyDeclaredKeys(root) {
+  const child = fork(
+    fileURLToPath(new URL("declared-keys.mjs", import.meta.url)),
+    [root],
+    { stdio: ["ignore", "ignore", "ignore", "ipc"] },
+  )
+  const { keys, error } = await new Promise((done) => {
+    child.once("message", done)
+    child.once("exit", () => done({}))
+  })
+  if (!keys)
+    throw new ConfigError(
+      error ??
+        `${CONFIG_FILE} could not be loaded to learn the keys to hide. Its error may hold one, so it is not shown here; \`worker up\` shows it.`,
+    )
+  for (const key of keys) process.env[key] = ""
 }
 
 const isObject = (value) =>
@@ -177,9 +207,8 @@ function checkStack(stack, name) {
   checkString(project, "stack.project")
   if (!PROJECT_PATTERN.test(project))
     fail("stack.project", `must match ${PROJECT_PATTERN}`)
-  const ref = stack.ref ?? "origin/main"
-  checkString(ref, "stack.ref")
-  return { compose: stack.compose, project, ref }
+  if (stack.ref !== undefined) checkString(stack.ref, "stack.ref")
+  return { compose: stack.compose, project, ref: stack.ref }
 }
 
 export function validateConfig(config) {

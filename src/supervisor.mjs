@@ -1,10 +1,10 @@
 // Detached supervisor of one worker env, started by `worker up` with the checkout
 // root, the mode and `fresh` to empty that mode's data first. Any service exit,
 // failed startup or termination signal tears the whole env down and drops its
-// resources; logs stay in .worker/. Once the env has been switched between its
-// modes, only the idle stop and `worker down` drop resources: see sets.mjs.
-// `worker up` asks for a switch with SIGUSR2, and `worker down` starts this
-// script with `remove` to drop the data of an env that no longer runs.
+// resources; logs stay in .worker/. SIGUSR2 asks it to stop and keep its data.
+// From then on only the idle stop of a mode, `--fresh` and `worker down` drop
+// that mode's data: see sets.mjs. `worker down` starts this script with `remove`
+// to drop the data of an env that no longer runs.
 // Each service port is a pass-through to the server's private port, and the env
 // stops once no connection has been open on any of them for the idle timeout.
 import { hostname } from "node:os"
@@ -17,21 +17,21 @@ import {
   resolveStep,
 } from "./config.mjs"
 import {
-  freePort,
+  heldPort,
   killGroups,
   runStep,
   spawnLogged,
   waitForHttp,
 } from "./process.mjs"
 import { holdPort, passThrough } from "./passthrough.mjs"
-import { RESOURCE_TYPES, provider } from "./resources.mjs"
+import { RESOURCE_TYPES } from "./resources.mjs"
 import {
   DEVELOPMENT,
   FAKES,
   dropResources,
-  heldOwner,
+  providers,
   readSets,
-  removeSets,
+  removeSet,
   writeSets,
 } from "./sets.mjs"
 import {
@@ -41,6 +41,7 @@ import {
   newEnvId,
   releaseLock,
   stateDir,
+  withdrawHandOver,
   writeRuntime,
 } from "./state.mjs"
 
@@ -54,28 +55,28 @@ try {
   process.exit(error instanceof LockHeldError ? LOCK_HELD_EXIT_CODE : 1)
 }
 
-const providers = (config) =>
-  Object.entries(config.resources).map(([name, options]) => ({
-    name,
-    type: options.type,
-    resource: provider(options),
-  }))
-
 if (mode === "remove") {
-  const removed = await loadConfig(root)
-    .then((config) => removeSets(root, providers(config)))
-    .catch((error) => console.error(error.message))
+  let removed = true
+  try {
+    for (const kept of Object.keys(readSets(root) ?? {}))
+      removed = (await removeSet(root, kept)) && removed
+  } catch (error) {
+    removed = false
+    console.error(error.message)
+  }
   releaseLock(root)
   process.exit(removed ? 0 : 1)
 }
+withdrawHandOver(root)
 
 const children = new Set()
 const created = []
-const owner = { host: hostname(), pid: process.pid, root, groups: [] }
+// Versions that know nothing of sets collect a dead `pid`, even one they read
+// long before, and leave a record without one alone. So it never has one.
+const owner = { host: hostname(), supervisor: process.pid, root, groups: [] }
 const ports = {}
-let resources = []
+let config
 let sets
-let switching = false
 let runtime = {
   pid: process.pid,
   root,
@@ -112,7 +113,7 @@ function cleanup({ error, stoppedBy } = {}) {
     save({ status: "stopping", ...(stoppedBy && { stoppedBy }) })
     await killGroups([...children].map((child) => child.pid))
     if (!sets) await dropResources(runtime.id, created.splice(0))
-    else if (stoppedBy === "idle") await removeSets(root, resources)
+    else if (stoppedBy === "idle") await removeSet(root, mode)
     save({
       status: error ? "failed" : "stopped",
       ...(error && { error }),
@@ -151,41 +152,47 @@ function armIdle() {
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"])
   process.on(signal, () => void cleanup())
 
-// The data is held before anything stops, so a switch interrupted at any point
-// leaves it to the next `worker up`.
-async function handOver() {
-  if (cleanupPromise || switching || runtime.status !== "running") return
-  switching = true
-  clearTimeout(idleTimer)
-  try {
-    saveSet({ id: runtime.id, ready: true, ports })
-    for (const { resource } of resources)
-      await resource.recordOwner(runtime.id, heldOwner(owner))
-  } catch ({ message }) {
-    switching = false
-    save({ switchError: { at: new Date().toISOString(), message } })
-    armIdle()
-    return
-  }
-  void cleanup({ stoppedBy: "switch" })
+// Data is kept before anything stops, so a switch interrupted at any point
+// leaves it to the next `worker up`. An env that never ran has none to keep.
+function handOver() {
+  if (cleanupPromise) return
+  if (runtime.status === "running")
+    try {
+      saveSet({
+        id: runtime.id,
+        ready: true,
+        resources: config.resources,
+        ports,
+      })
+    } catch (error) {
+      console.error(`Could not keep the data: ${error.message}`)
+      withdrawHandOver(root)
+      return
+    }
+  void cleanup()
 }
-process.on("SIGUSR2", () => void handOver())
+process.on("SIGUSR2", handOver)
 
-async function assertHeld(config, id) {
-  for (const { name, type, resource } of resources) {
-    if (RESOURCE_TYPES[type].volatile) continue
+const typesOf = (resources) =>
+  Object.entries(resources)
+    .map(([name, { type }]) => `${name} (${type})`)
+    .sort()
+    .join(", ")
+
+async function assertWhole({ id, resources: kept }, resources) {
+  const [before, now] = [typesOf(kept), typesOf(config.resources)]
+  if (before !== now)
+    throw new Error(
+      `The ${mode} data ${id} was created with the resources ${before || "none"}, and the config now has ${now || "none"}. Run with the variables it was created with, or remove it with \`worker down\`.`,
+    )
+  for (const { name, resource } of resources) {
+    if (RESOURCE_TYPES[config.resources[name].type].volatile) continue
     const records = await resource.list(config.name)
     if (!records.some((record) => record.id === id))
       throw new Error(
         `resources.${name} no longer holds the ${mode} data ${id}; \`worker down\` removes what is left of it`,
       )
   }
-}
-
-async function discard(known) {
-  saveSet({ ...known, ready: false })
-  if (!(await dropResources(known.id, resources)))
-    throw new Error(`Could not empty the ${mode} data ${known.id}`)
 }
 
 async function reservePort(name, wanted, listen) {
@@ -196,7 +203,8 @@ async function reservePort(name, wanted, listen) {
 
 async function start() {
   save({})
-  const config = await loadConfig(root)
+  sets = readSets(root)
+  config = await loadConfig(root, mode)
   const paidServices = paidServiceStates(config, mode)
   save({ name: config.name, idleTimeoutMs: idleTimeoutMs(config) })
   if (Object.keys(paidServices).length) save({ paidServices })
@@ -207,8 +215,7 @@ async function start() {
     ([, { fakesOnly }]) => mode === FAKES || !fakesOnly,
   )
 
-  resources = providers(config)
-  sets = readSets(root)
+  const resources = providers(config.resources)
   const known = sets?.[mode]
   const fresh = mode === FAKES && option === "fresh"
   // A set that never ran holds nothing of value and may be half set up.
@@ -217,11 +224,14 @@ async function start() {
   save({ id })
   for (const { name, resource } of resources)
     await resource.check(`resources.${name}`)
-  if (resumed) await assertHeld(config, id)
-  else if (known) await discard(known)
+  if (resumed) await assertWhole(resumed, resources)
+  else if (known) {
+    if (!(await removeSet(root, mode)))
+      throw new Error(`Could not empty the ${mode} data ${known.id}`)
+  }
   if (cleanupPromise) return
-  if (sets && !resumed) saveSet({ id, ready: false })
-  const recorded = () => (sets ? heldOwner(owner) : owner)
+  if (sets && !resumed)
+    saveSet({ id, ready: false, resources: config.resources })
 
   const host = `${id.replaceAll("_", "-")}.${config.name}.localhost`
   const values = { id, name: config.name, root, host }
@@ -229,8 +239,8 @@ async function start() {
   for (const { name, resource } of resources) {
     if (cleanupPromise) return
     created.push({ name, resource })
-    if (resumed) await resource.recordOwner(id, recorded())
-    else await resource.create(id, recorded())
+    if (resumed) await resource.recordOwner(id, owner)
+    else await resource.create(id, owner)
     const resourceValues = resource.values(id)
     exposed[name] = { type: config.resources[name].type, ...resourceValues }
     for (const [key, value] of Object.entries(resourceValues))
@@ -244,9 +254,11 @@ async function start() {
       for (const port of Object.values(set.ports ?? {})) await holdPort(port)
 
   const services = {}
+  const privatePorts = {}
   for (const [name, service] of Object.entries(config.services)) {
     const serves = served.some(([other]) => other === name)
-    const privatePort = serves ? await freePort() : undefined
+    if (serves) privatePorts[name] = await heldPort()
+    const privatePort = privatePorts[name]?.port
     await reservePort(name, resumed?.ports?.[name], async (wanted) => {
       if (!serves) return holdPort(wanted)
       const front = await passThrough(privatePort, onConnections, wanted)
@@ -289,6 +301,8 @@ async function start() {
       url: services[name].url,
       origin: services[name].origin,
     }
+    await privatePorts[name].release()
+    if (cleanupPromise) return
     const child = track(
       spawnLogged({
         ...resolve(service, own),
@@ -311,7 +325,7 @@ async function start() {
   save({ services })
 
   owner.groups = Object.values(services).map((service) => service.pid)
-  for (const { resource } of created) await resource.recordOwner(id, recorded())
+  for (const { resource } of created) await resource.recordOwner(id, owner)
 
   const running = () => !cleanupPromise
   const ready = await Promise.all(
@@ -332,7 +346,7 @@ async function start() {
       `${late.map(([name]) => name).join(", ")} did not answer health within ${config.startTimeoutMs} ms`,
     )
 
-  if (sets) saveSet({ id, ready: true, ports })
+  if (sets) saveSet({ id, ready: true, resources: config.resources, ports })
   save({ status: "running", readyAt: new Date().toISOString() })
   console.log(`Worker env ${id} is running`)
   armIdle()

@@ -3,15 +3,22 @@ import { closeSync, openSync, readFileSync, realpathSync } from "node:fs"
 import { join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
 import { collectDeadEnvs, stopLocalOrphans } from "./collect.mjs"
-import { findRoot, loadConfig, resolveStep } from "./config.mjs"
+import {
+  emptyDeclaredKeys,
+  findRoot,
+  loadConfig,
+  resolveStep,
+} from "./config.mjs"
 import { isAlive, killGroups, runStep, sleep } from "./process.mjs"
-import { DEVELOPMENT, FAKES, readSets } from "./sets.mjs"
+import { DEVELOPMENT, FAKES, keptData, readSets } from "./sets.mjs"
 import { StackError, ensureStack } from "./stack.mjs"
 import {
   LOCK_HELD_EXIT_CODE,
   SUPERVISOR_SCRIPT,
+  handOverRequest,
   liveSupervisor,
   readRuntime,
+  requestHandOver,
   stateDir,
 } from "./state.mjs"
 
@@ -103,12 +110,11 @@ async function waitForSupervisor(root, pid, exited = () => !isAlive(pid)) {
   }
 }
 
-function reportKeptData(root) {
-  if (readSets(root)?.[DEVELOPMENT]?.ready)
-    console.error(
-      "\nThe development data is kept: `worker up` resumes it, `worker down` removes it.",
-    )
-}
+const keptLines = (kept) =>
+  Object.entries(kept).map(
+    ([mode, id]) =>
+      `The ${mode} data ${id} is kept: \`worker up${mode === FAKES ? " --fakes" : ""}\` resumes it, \`worker down\` removes it.`,
+  )
 
 function report(runtime, root) {
   if (runtime?.status === "running") {
@@ -121,7 +127,7 @@ function report(runtime, root) {
   const supervisorLog = tail(join(root, ".worker", "supervisor.log"))
   if (supervisorLog)
     console.error(`\n.worker/supervisor.log:\n${supervisorLog}`)
-  reportKeptData(root)
+  for (const line of keptLines(keptData(root))) console.error(line)
   return 1
 }
 
@@ -166,31 +172,22 @@ function startSupervisor(root, state, args) {
   return { pid: child.pid, exitCode: () => exitCode }
 }
 
-// Stops the services of a live env and keeps its data. Returns whether the
-// other mode may start.
-async function handOver(root, { pid, mode, switchError }) {
-  if (!mode) {
-    console.error(
-      "An older version of worker-env started this env and cannot switch it. Run `worker down` first; that removes its data.",
-    )
-    return false
-  }
-  console.log(`Stopping the ${mode} services; their data stays`)
+const KEEP_REFUSED =
+  "The env could not keep its data, so it still runs as before; see .worker/supervisor.log"
+const OLDER_SUPERVISOR =
+  "An older version of worker-env started this env and cannot keep its data. Run `worker down` first; that removes it."
+
+// Asks the supervisor to stop and keep its data. Resolves to false when it
+// refused and the env runs on. Repeating the request of another command, which
+// may be dead, is harmless.
+async function handOver(root, pid) {
+  requestHandOver(root, pid)
   if (liveSupervisor(root) === pid) process.kill(pid, "SIGUSR2")
   const deadline = Date.now() + 60_000
   while (isAlive(pid)) {
-    const runtime = readRuntime(root)
-    const refused = runtime?.pid === pid ? runtime.switchError : undefined
-    if (refused && refused.at !== switchError?.at) {
-      console.error(
-        `Could not switch, the env still runs as before: ${refused.message}`,
-      )
-      return false
-    }
-    if (Date.now() > deadline) {
-      console.error(`Supervisor ${pid} did not stop in time`)
-      return false
-    }
+    if (handOverRequest(root) !== pid) return false
+    if (Date.now() > deadline)
+      throw new Error(`Supervisor ${pid} did not stop in time`)
     await sleep(100)
   }
   return true
@@ -222,19 +219,35 @@ export async function up(args) {
   }
   const mode = args.includes("--fakes") ? FAKES : DEVELOPMENT
   const root = findRoot()
-  const config = await loadConfig(root)
+  readSets(root)
+  if (mode === FAKES) await emptyDeclaredKeys(root)
+  const config = await loadConfig(root, mode)
   const state = stateDir(root)
 
   let prepared = false
   for (;;) {
     const running = await existingEnv(root)
+    if (running && handOverRequest(root) === running.pid) {
+      await handOver(root, running.pid)
+      continue
+    }
     if (running && !fresh && (running.mode ?? DEVELOPMENT) === mode) {
       console.log(`Already running.\n${describe(running, root)}`)
       return 0
     }
-    if (running && !(await handOver(root, running))) return 1
+    if (running && !running.mode) {
+      console.error(OLDER_SUPERVISOR)
+      return 1
+    }
+    if (running) {
+      console.log(`Stopping the ${running.mode} services; their data stays`)
+      if (!(await handOver(root, running.pid))) {
+        console.error(KEEP_REFUSED)
+        return 1
+      }
+    }
     if (!prepared && !(await prepare(root, config, state))) {
-      reportKeptData(root)
+      for (const line of keptLines(keptData(root))) console.error(line)
       return 1
     }
     prepared = true
@@ -275,8 +288,33 @@ async function stopEnv(root, pid) {
   console.log(`Worker env ${id} stopped`)
 }
 
-export async function down() {
+async function stopAndKeep(root) {
+  const pid = liveSupervisor(root)
+  if (pid) {
+    const runtime = readRuntime(root)
+    if (runtime?.pid === pid && !runtime.mode) {
+      console.error(OLDER_SUPERVISOR)
+      return 1
+    }
+    if (!(await handOver(root, pid))) {
+      console.error(KEEP_REFUSED)
+      return 1
+    }
+  }
+  await stopLocalOrphans(root)
+  const kept = keptLines(keptData(root))
+  console.log([`No worker env runs in ${root}`, ...kept].join("\n"))
+  return 0
+}
+
+export async function down(args) {
+  const unknown = args.filter((arg) => arg !== "--keep")
+  if (unknown.length) {
+    console.error(`Unknown option ${unknown.join(" ")}`)
+    return 1
+  }
   const root = findRoot()
+  if (args.includes("--keep")) return stopAndKeep(root)
   for (;;) {
     const pid = liveSupervisor(root)
     if (pid) await stopEnv(root, pid)
@@ -294,7 +332,7 @@ export async function down() {
     if (status === LOCK_HELD_EXIT_CODE) continue
     if (status !== 0) {
       console.error(
-        "Some data could not be removed; run `worker down` again to retry",
+        "Some data could not be removed and stays on record; run `worker down` again to retry",
       )
       return 1
     }
@@ -308,13 +346,20 @@ export async function status(args) {
   const pid = liveSupervisor(root)
   const runtime = pid ? readRuntime(root) : undefined
   const env = runtime?.pid === pid ? runtime : undefined
+  const { [env?.mode]: _, ...kept } = keptData(root)
+  const stopped = Object.keys(kept).length ? "stopped" : "absent"
   if (args.includes("--json")) {
-    const record = env && { ...env, idleStopInMs: idleStopInMs(env) }
-    console.log(JSON.stringify(record ?? { status: "absent", root }, null, 2))
-  } else if (env) {
-    console.log(describe(env, root))
+    const record = env
+      ? { ...env, idleStopInMs: idleStopInMs(env) }
+      : { status: stopped, root }
+    console.log(JSON.stringify({ ...record, kept }, null, 2))
   } else {
-    console.log(`No worker env runs in ${root}`)
+    console.log(
+      [
+        env ? describe(env, root) : `No worker env runs in ${root}`,
+        ...keptLines(kept),
+      ].join("\n"),
+    )
   }
   return env?.status === "running" ? 0 : 1
 }

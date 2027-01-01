@@ -4,6 +4,7 @@ import { createServer } from "node:http"
 const { PORT, SELF_ORIGIN, API_URL, FAIL, IMAGES_URL, FIXTURE_IMAGES_KEY } =
   process.env
 
+if (process.env.DUMP_ENV) console.log(process.env)
 if (FAIL === "start") process.exit(1)
 if (FAIL === "later") setTimeout(() => process.exit(1), 3_000)
 

@@ -2,8 +2,8 @@
 // deleted checkout). An env id is collected only when every owner recorded on
 // its resources names a dead supervisor on this host: live envs, envs of other
 // hosts, resources without a readable owner (a supervisor still starting) and
-// the data a switched checkout still names stay. Orphaned services are stopped before their resources are dropped, or
-// they would keep writing after the drop.
+// the data a checkout still keeps stay. Orphaned services are stopped before
+// their resources are dropped, or they would keep writing after the drop.
 import { hostname } from "node:os"
 import { killGroups, leadsGroupIn } from "./process.mjs"
 import { provider } from "./resources.mjs"
@@ -26,13 +26,16 @@ export function planCollection({
     if (owner) env.owners.push(owner)
     envs.set(id, env)
   }
-  const pidOf = ({ pid, heldBy }) => pid ?? heldBy
+  // Versions without sets recorded `pid`; see `owner` in supervisor.mjs.
+  const pidOf = ({ pid, supervisor }) => supervisor ?? pid
+  // Liveness first: a supervisor keeps its data before it exits, so data that
+  // is not kept once the supervisor is dead never will be.
   const dead = (owner, id) =>
     owner.host === host &&
     Number.isInteger(pidOf(owner)) &&
     typeof owner.root === "string" &&
     !isLive(pidOf(owner), owner.root) &&
-    !isKept(owner, id)
+    !isKept(owner.root, id)
   return [...envs.values()]
     .filter(
       ({ id, owners }) =>

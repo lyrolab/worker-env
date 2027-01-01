@@ -192,7 +192,7 @@ test("interpolates values", () => {
   assert.equal(interpolate("${a}-${b.c}", { a: "1", "b.c": "2" }), "1-2")
 })
 
-test("a stack defaults its project to the name and its ref to origin/main", () => {
+test("a stack defaults its project to the name and leaves its ref unset", () => {
   const config = validateConfig({
     ...valid(),
     stack: { compose: "docker-compose.yml" },
@@ -200,7 +200,7 @@ test("a stack defaults its project to the name and its ref to origin/main", () =
   assert.deepEqual(config.stack, {
     compose: "docker-compose.yml",
     project: "my-app",
-    ref: "origin/main",
+    ref: undefined,
   })
   assert.equal(validateConfig(valid()).stack, undefined)
 })

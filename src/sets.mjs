@@ -1,44 +1,66 @@
-// The data of an env that has been switched between its two modes: one set per
-// mode, each an env id with its own resources and ports. `.worker/sets.json`
-// exists from the first switch until `worker down` or the idle stop. While it
-// names an id, no failure, signal or other checkout drops that id's resources.
+// The data of an env that outlives its supervisor: one set per mode, each an
+// env id with the resources and ports it was created with. `.worker/sets.json`
+// exists from the first hand-over on. While it names an id, no failure, signal
+// or other checkout drops that id's resources. It records the checkout it
+// belongs to, so a copied `.worker` never reaches the original's data.
 import { readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
+import { provider } from "./resources.mjs"
 import { writeJson } from "./state.mjs"
 
 export const DEVELOPMENT = "development"
 export const FAKES = "fakes"
+
+export class SetsError extends Error {}
 
 const setsFile = (root) => join(root, ".worker", "sets.json")
 
 // Any problem but an absent file throws: reading it as "no sets" would start a
 // new set and lose track of the development data.
 export function readSets(root) {
+  const file = setsFile(root)
   let text
   try {
-    text = readFileSync(setsFile(root), "utf8")
+    text = readFileSync(file, "utf8")
   } catch (error) {
     if (["ENOENT", "ENOTDIR"].includes(error.code)) return undefined
     throw error
   }
-  return JSON.parse(text)
+  const saved = JSON.parse(text)
+  if (saved.root !== root)
+    throw new SetsError(
+      `${file} names the data of ${saved.root}, not of this checkout. Delete ${file} if this checkout is a copy.`,
+    )
+  return saved.sets
 }
 
-export const writeSets = (root, sets) => writeJson(setsFile(root), sets)
+export function writeSets(root, sets) {
+  if (Object.keys(sets).length) writeJson(setsFile(root), { root, sets })
+  else rmSync(setsFile(root), { force: true })
+}
 
-// An owner record without `pid`: versions of worker-env that know nothing of
-// sets collect a dead `pid`, and leave a record without one alone.
-export const heldOwner = ({ pid, ...owner }) => ({ ...owner, heldBy: pid })
+// The ids of the data a next `worker up` resumes, by mode.
+export const keptData = (root) =>
+  Object.fromEntries(
+    Object.entries(readSets(root) ?? {})
+      .filter(([, { ready }]) => ready)
+      .map(([mode, { id }]) => [mode, id]),
+  )
 
-// Another user's checkout may be unreadable: its held data stays.
-export function keepsSet(owner, id) {
+// What cannot be read, such as another user's checkout, may be kept data.
+export function keepsSet(root, id) {
   try {
-    const sets = readSets(owner.root) ?? {}
-    return Object.values(sets).some((set) => set.id === id)
+    return Object.values(readSets(root) ?? {}).some((set) => set.id === id)
   } catch {
-    return owner.heldBy !== undefined
+    return true
   }
 }
+
+export const providers = (resources) =>
+  Object.entries(resources).map(([name, options]) => ({
+    name,
+    resource: provider(options),
+  }))
 
 // Resolves to whether every resource was dropped.
 export async function dropResources(id, resources) {
@@ -51,19 +73,15 @@ export async function dropResources(id, resources) {
   return dropped
 }
 
-// Sets are marked unusable first, so a removal interrupted halfway is never
-// resumed as if its data were whole. They stay named until all are dropped.
-export async function removeSets(root, resources) {
-  const sets = Object.entries(readSets(root) ?? {})
-  writeSets(
-    root,
-    Object.fromEntries(
-      sets.map(([mode, set]) => [mode, { ...set, ready: false }]),
-    ),
-  )
-  let dropped = true
-  for (const [, { id }] of sets)
-    dropped = (await dropResources(id, resources)) && dropped
-  if (dropped) rmSync(setsFile(root), { force: true })
-  return dropped
+// Drops the resources a set was created with, whatever the config says now. The
+// set is marked unusable first, so a removal interrupted halfway is never
+// resumed as if its data were whole, and stays named until all is dropped.
+export async function removeSet(root, mode) {
+  const set = readSets(root)?.[mode]
+  if (!set) return true
+  writeSets(root, { ...readSets(root), [mode]: { ...set, ready: false } })
+  if (!(await dropResources(set.id, providers(set.resources)))) return false
+  const { [mode]: _, ...others } = readSets(root)
+  writeSets(root, others)
+  return true
 }

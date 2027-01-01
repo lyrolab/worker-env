@@ -49,15 +49,24 @@ export function leadsGroupIn(pgid, root) {
   return cwd === root || cwd.startsWith(`${root}/`)
 }
 
-export const freePort = () =>
+// A free port nothing else can take until `release`.
+export const heldPort = () =>
   new Promise((done, reject) => {
-    const server = createServer()
+    const server = createServer((client) => client.destroy())
     server.once("error", reject)
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address()
-      server.close(() => done(port))
-    })
+    server.listen(0, "127.0.0.1", () =>
+      done({
+        port: server.address().port,
+        release: () => new Promise((released) => server.close(released)),
+      }),
+    )
   })
+
+export async function freePort() {
+  const { port, release } = await heldPort()
+  await release()
+  return port
+}
 
 const groupAlive = (pgid) => {
   try {
