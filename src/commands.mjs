@@ -29,6 +29,7 @@ import {
   requestFakesRemoval,
   requestHandOver,
   stateDir,
+  supervisorTask,
 } from "./state.mjs"
 
 const supervisorPath = realpathSync(
@@ -166,29 +167,55 @@ function patience(command) {
   }
 }
 
-const unreported = (pid) =>
-  `process ${pid}, which holds .worker/dev.lock and removes data or has just started`
+// A supervisor writes its record as soon as it holds the lock.
+const UNRECORDED_AFTER_MS = 5_000
 
-// The record of the env that holds the lock. A holder without one removes data or
-// has just started, so it is waited for and never signalled.
-async function reportedEnv(root, wait) {
-  for (;;) {
+// Returns a function that tells what holds the lock: `env` is the record of the env
+// that runs, or only its pid and mode once it is clear that its record is gone.
+// Without one, `awaited` names what to wait for. A process that removes data is
+// never an env, so nothing signals it.
+function watchLock(root) {
+  let holder
+  let since
+  return () => {
     const pid = liveSupervisor(root)
-    if (!pid) return undefined
+    if (pid !== holder) [holder, since] = [pid, Date.now()]
+    if (!pid) return {}
     const runtime = readRuntime(root)
-    if (runtime?.pid === pid) return runtime
-    await wait(unreported(pid))
+    if (runtime?.pid === pid) return { env: runtime }
+    const task = supervisorTask(pid, root)
+    if (task === undefined)
+      return { awaited: `process ${pid}, which holds .worker/dev.lock` }
+    if (task === "remove")
+      return { awaited: `process ${pid}, which removes data` }
+    if (Date.now() - since < UNRECORDED_AFTER_MS)
+      return { awaited: `supervisor ${pid}, which has just started` }
+    return { env: { pid, mode: task || undefined, unrecorded: true } }
+  }
+}
+
+const unrecorded = ({ pid, mode }) =>
+  `The record .worker/runtime.json of the ${mode} env that runs (supervisor ${pid}) is gone. Nothing was changed. Stop that env first: \`worker down --keep\` keeps its data, \`worker down\` removes it.`
+
+async function lockedEnv(root, wait) {
+  const holder = watchLock(root)
+  for (;;) {
+    const { env, awaited } = holder()
+    if (!awaited) return env
+    await wait(awaited)
   }
 }
 
 async function existingEnv(root) {
-  const wait = patience("worker up")
+  let wait = patience("worker up")
   for (;;) {
-    const runtime = await reportedEnv(root, wait)
-    if (!runtime || runtime.status === "running") return runtime
-    // A start has limits of its own.
-    if (runtime.status === "starting") await sleep(200)
-    else await wait(`supervisor ${runtime.pid} to stop`)
+    const env = await lockedEnv(root, wait)
+    if (!env || env.unrecorded || env.status === "running") return env
+    if (env.status === "starting") {
+      // A start lasts as long as its setup, and does not count as waiting.
+      wait = patience("worker up")
+      await sleep(200)
+    } else await wait(`supervisor ${env.pid} to stop`)
   }
 }
 
@@ -237,7 +264,9 @@ async function handOver(root, pid) {
   while (isAlive(pid)) {
     if (handOverRequest(root) !== pid) return false
     if (Date.now() > deadline)
-      throw new Error(`Supervisor ${pid} did not stop in time`)
+      throw new WaitError(
+        `Gave up after 60 s of waiting for supervisor ${pid} to stop and keep its data. Run the same command again to retry.`,
+      )
     await sleep(100)
   }
   return true
@@ -282,12 +311,20 @@ export async function up(args) {
       await handOver(root, running.pid)
       continue
     }
-    if (running && !fresh && (running.mode ?? DEVELOPMENT) === mode) {
+    if (
+      running?.status === "running" &&
+      !fresh &&
+      (running.mode ?? DEVELOPMENT) === mode
+    ) {
       console.log(`Already running.\n${describe(running, root)}`)
       return 0
     }
     if (running && !running.mode) {
       console.error(OLDER_SUPERVISOR)
+      return 1
+    }
+    if (running?.unrecorded) {
+      console.error(unrecorded(running))
       return 1
     }
     const known = readSets(root)[mode]
@@ -358,7 +395,7 @@ async function stopEnv(root, before, wait) {
 }
 
 async function stopAndKeep(root) {
-  const runtime = await reportedEnv(root, patience("worker down --keep"))
+  const runtime = await lockedEnv(root, patience("worker down --keep"))
   if (runtime) {
     if (!runtime.mode) {
       console.error(OLDER_SUPERVISOR)
@@ -412,6 +449,7 @@ const CANNOT_REMOVE_FAKES =
 // mode for life, hence stopping the one of the fakes never stops development.
 async function removeFakes(root) {
   const wait = patience("worker down --fakes")
+  const holder = watchLock(root)
   let found = false
   let asked
   for (;;) {
@@ -419,12 +457,12 @@ async function removeFakes(root) {
     // Read before the sets, which then show what an answer did.
     const request = fakesRemovalRequest(root)
     const fakes = readSets(root)[FAKES]
-    const pid = liveSupervisor(root)
-    const runtime = pid && readRuntime(root)
-    if (pid && runtime?.pid !== pid) {
-      await wait(unreported(pid))
+    const { env: runtime, awaited } = holder()
+    if (awaited) {
+      await wait(awaited)
       continue
     }
+    const pid = runtime?.pid
     if (runtime?.mode === FAKES) {
       found = true
       await stopEnv(root, runtime, wait)
@@ -439,6 +477,10 @@ async function removeFakes(root) {
       return 0
     }
     found = true
+    if (runtime?.unrecorded) {
+      console.error(unrecorded(runtime))
+      return 1
+    }
     if (pid && !runtime.removesFakes) {
       console.error(CANNOT_REMOVE_FAKES)
       return 1
@@ -502,7 +544,7 @@ export async function down(args) {
   if (fakes) return removeFakes(root)
   const wait = patience("worker down")
   for (;;) {
-    const runtime = await reportedEnv(root, wait)
+    const runtime = await lockedEnv(root, wait)
     if (runtime) await stopEnv(root, runtime, wait)
     protectState(root)
     await stopLocalOrphans(root)

@@ -138,9 +138,17 @@ export function isSupervisor(pid, root) {
   if (!isAlive(pid)) return false
   const command = commandLine(pid)
   if (command === "") return isAlive(pid)
-  const [, args] = command.split(`${SUPERVISOR_SCRIPT} ${root}`)
+  const args = supervisorArgs(command, root)
   return args !== undefined && SUPERVISOR_ARGS.test(args)
 }
+
+const supervisorArgs = (command, root) =>
+  command.split(`${SUPERVISOR_SCRIPT} ${root}`)[1]
+
+// What a supervisor was started for: a mode, or "remove". It is empty for versions
+// without modes, and undefined when the command line cannot be read.
+export const supervisorTask = (pid, root) =>
+  supervisorArgs(commandLine(pid), root)?.trim().split(" ")[0]
 
 // Older versions create the lock before its owner file; a fresh ownerless lock is
 // a supervisor of theirs starting, not a stale one.

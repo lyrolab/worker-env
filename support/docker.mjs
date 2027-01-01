@@ -1,4 +1,4 @@
-// A `docker` whose Mongo container answers after a delay the test sets. As with
+// A `docker` whose Mongo container holds back the answers the test asks it to. As with
 // the real one, a command in the container outlives a killed `docker exec`.
 import {
   chmodSync,
@@ -28,17 +28,20 @@ else {
 `
 
 const MONGOSH = `#!/usr/bin/env node
-const { appendFileSync, readFileSync, readdirSync, rmSync, writeFileSync } = require("node:fs")
+const { appendFileSync, existsSync, readdirSync, rmSync, writeFileSync } = require("node:fs")
 const at = (name) => __dirname + "/" + name
 const [, database, , script] = process.argv.slice(2)
 const operation = ["dropDatabase", "listDatabases", "replaceOne"].find((name) => script.includes(name))
 appendFileSync(at("log"), operation + " " + database + " " + process.pid + "\\n")
-setTimeout(() => {
+const until = Date.now() + 120_000
+const poll = setInterval(() => {
+  if (existsSync(at("held-" + operation)) && Date.now() < until) return
+  clearInterval(poll)
   if (operation === "replaceOne") writeFileSync(at("databases/" + database), "")
   if (operation === "dropDatabase") rmSync(at("databases/" + database), { force: true })
   if (operation === "listDatabases")
     console.log(JSON.stringify(readdirSync(at("databases")).map((name) => [name, null])))
-}, Number(readFileSync(at("delay"), "utf8")))
+}, 10)
 `
 
 export function stubDocker() {
@@ -52,13 +55,16 @@ export function stubDocker() {
     writeFileSync(at(name), script)
     chmodSync(at(name), 0o755)
   }
-  writeFileSync(at("delay"), "0")
   return {
     env: {
       FIXTURE_MONGO: "stub",
       PATH: `${dir}${delimiter}${process.env.PATH}`,
     },
-    delay: (ms) => writeFileSync(at("delay"), String(ms)),
+    hold: (operation) => writeFileSync(at(`held-${operation}`), ""),
+    release: () => {
+      for (const name of readdirSync(dir).filter((n) => n.startsWith("held-")))
+        rmSync(at(name))
+    },
     hang: () => writeFileSync(at("hangs"), ""),
     databases: () => readdirSync(at("databases")),
     // What ran in the container, oldest first.

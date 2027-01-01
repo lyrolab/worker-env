@@ -268,7 +268,7 @@ describe("a Mongo that does not answer", () => {
     [
       "ends what runs in the container",
       process.platform === "darwin" && "macOS has no timeout(1)",
-      (mongo) => mongo.delay(90_000),
+      (mongo) => mongo.hold("dropDatabase"),
     ],
     ["ends a docker that hangs", false, (mongo) => mongo.hang()],
   ])

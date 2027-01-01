@@ -61,7 +61,7 @@ function stubbedMongo() {
 }
 
 after(async () => {
-  for (const mongo of stubs) mongo.delay(0)
+  for (const mongo of stubs) mongo.release()
   await removeCheckouts(MODES)
   for (const mongo of stubs) mongo.remove()
 })
@@ -145,6 +145,24 @@ function holdLock(dir, pid) {
   mkdirSync(join(dir, ".worker", "dev.lock"), { recursive: true })
   const owner = join(dir, ".worker", "dev.lock", "owner")
   writeFileSync(owner, JSON.stringify({ pid }))
+}
+
+// Starts a command, and tells once it has paused to wait for another process.
+function waitingWorker(dir, args, env) {
+  const [hook, paused] = ["waits.mjs", "waits"].map((name) => join(dir, name))
+  writeFileSync(
+    hook,
+    `import { writeFileSync } from "node:fs"
+const { setTimeout } = globalThis
+if (process.argv[1].endsWith("worker.mjs"))
+  globalThis.setTimeout = (...args) => {
+    writeFileSync(${JSON.stringify(paused)}, "")
+    return setTimeout(...args)
+  }
+`,
+  )
+  const done = worker(dir, args, { ...env, NODE_OPTIONS: `--import=${hook}` })
+  return { done, waits: () => waitFor(() => existsSync(paused)) }
 }
 
 describe("worker up with paid services", { concurrency: true }, () => {
@@ -631,6 +649,7 @@ describe("down --fakes", { concurrency: true }, () => {
 
   test("killing stuck fakes spares the services of an env that started meanwhile", async () => {
     const dir = checkout()
+    const removal = pretendSupervisor(dir, "remove")
     const stuck = pretendSupervisor(dir, "fakes")
     const next = pretendSupervisor(dir, "development")
     const [old, started] = [pretendService(dir), pretendService(dir)]
@@ -643,35 +662,21 @@ describe("down --fakes", { concurrency: true }, () => {
         services: { api: { pid: service } },
       })
     try {
-      holdLock(dir, stuck)
-      await waitFor(() => liveSupervisor(dir) === stuck)
+      holdLock(dir, removal)
+      await waitFor(() => liveSupervisor(dir) === removal)
       const down = worker(dir, DOWN, MODES)
       // They are killed 30 s later, past the limit of the command: gone is gone.
       await sleep(40_000)
       record(stuck, "fakes", old)
+      holdLock(dir, stuck)
       await sleep(3000)
       record(next, "development", started)
       await ok(down)
       assert.deepEqual([stuck, old].filter(isAlive), [])
       assert.deepEqual([next, started].filter(isAlive), [next, started])
     } finally {
-      for (const pid of [stuck, next, old, started].filter(isAlive))
+      for (const pid of [removal, stuck, next, old, started].filter(isAlive))
         process.kill(pid, "SIGKILL")
-    }
-  })
-
-  test("gives up on a supervisor that reports nothing, and says so", async () => {
-    const dir = checkout()
-    const pid = pretendSupervisor(dir, "development")
-    try {
-      holdLock(dir, pid)
-      await waitFor(() => liveSupervisor(dir) === pid)
-      const { code, stderr } = await worker(dir, DOWN, MODES)
-      assert.equal(code, 1)
-      assert.match(stderr, /waiting for process \d+, which holds/)
-      assert.ok(isAlive(pid))
-    } finally {
-      process.kill(pid, "SIGKILL")
     }
   })
 
@@ -698,11 +703,14 @@ describe("a removal in progress", { concurrency: true }, () => {
   for (const first of [["down"], ["down", "--fakes"]])
     test(`${first.join(" ")} first, down and down --fakes wait for each other`, async () => {
       const { mongo, env, dir, sets } = await bothKept()
-      mongo.delay(1500)
+      mongo.hold("dropDatabase")
       const second = first.length > 1 ? ["down"] : ["down", "--fakes"]
       const one = worker(dir, first, env)
       await waitFor(() => mongo.calls("dropDatabase").length)
-      const outputs = await Promise.all([ok(one), ok(worker(dir, second, env))])
+      const two = waitingWorker(dir, second, env)
+      await two.waits()
+      mongo.release()
+      const outputs = await Promise.all([ok(one), ok(two.done)])
       assert.ok(!outputs.join("").includes("undefined"))
       assert.deepEqual(
         mongo
@@ -718,10 +726,13 @@ describe("a removal in progress", { concurrency: true }, () => {
 
   test("down --keep and up wait for the removal of the fakes", async () => {
     const { mongo, env, dir, sets } = await bothKept()
-    mongo.delay(1500)
+    mongo.hold("dropDatabase")
     const removal = worker(dir, ["down", "--fakes"], env)
     await waitFor(() => mongo.calls("dropDatabase").length)
-    await ok(worker(dir, ["down", "--keep"], env))
+    const keep = waitingWorker(dir, ["down", "--keep"], env)
+    await keep.waits()
+    mongo.release()
+    await ok(keep.done)
     assert.deepEqual(Object.keys(readSets(dir)), ["development"])
     await ok(removal)
     await ok(worker(dir, ["up"], env))
@@ -731,11 +742,12 @@ describe("a removal in progress", { concurrency: true }, () => {
 
   test("it goes on when the command that started it is killed", async () => {
     const { mongo, env, dir } = await bothKept()
-    mongo.delay(1500)
+    mongo.hold("dropDatabase")
     const { child, done } = startWorker(dir, ["down", "--fakes"], env)
     await waitFor(() => mongo.calls("dropDatabase").length)
     child.kill("SIGKILL")
     await done
+    mongo.release()
     await waitFor(() => !readSets(dir).fakes)
     assert.equal(mongo.calls("dropDatabase").length, 1)
   })
@@ -765,15 +777,18 @@ describe("a removal in progress", { concurrency: true }, () => {
     test(`${args.join(" ")} waits for a database still being created`, async () => {
       const { mongo, env } = stubbedMongo()
       const dir = checkout()
-      mongo.delay(2000)
+      mongo.hold("replaceOne")
       const up = worker(dir, ["up", "--fakes"], env)
       await waitFor(() => mongo.calls("replaceOne").length)
-      // Dropping takes no time, creating still does.
-      mongo.delay(0)
-      await ok(worker(dir, args, env))
-      assert.deepEqual(readSets(dir), {})
+      const down = worker(dir, args, env)
+      await waitFor(() => runtime(dir).status !== "starting")
+      // Time to drop too early.
+      await Promise.race([down, sleep(2000)])
+      assert.equal(mongo.calls("dropDatabase").length, 0)
+      mongo.release()
+      await ok(down)
       await up
-      await sleep(2500)
+      assert.deepEqual(readSets(dir), {})
       assert.deepEqual(mongo.databases(), [])
       assert.equal(mongo.calls("replaceOne").length, 1)
     })
@@ -784,7 +799,7 @@ describe("a removal in progress", { concurrency: true }, () => {
       join(dir, "setup.mjs"),
       `import { appendFileSync } from "node:fs"
 process.on("SIGTERM", () => process.exit())
-setTimeout(() => process.exit(), 20_000)
+setTimeout(() => process.exit(), 60_000)
 appendFileSync("steps.txt", process.pid + "\\n")`,
     )
     const config = join(dir, "worker.config.mjs")
@@ -799,7 +814,8 @@ export default { ...config, setup: [...config.setup, ...config.setup] }`,
     await waitFor(() => existsSync(join(dir, "steps.txt")) && steps()[0])
     await ok(worker(dir, ["down", "--fakes"], MODES))
     await up
-    await sleep(500)
+    // Time for a second one to start.
+    await sleep(2500)
     assert.equal(steps().length, 1)
     assert.ok(!isAlive(Number(steps()[0])))
   })
@@ -808,22 +824,79 @@ export default { ...config, setup: [...config.setup, ...config.setup] }`,
     const { mongo, env, dir } = await bothKept()
     await ok(worker(dir, ["up"], env))
     const { url } = runtime(dir).services.api
-    mongo.delay(5000)
-    let done = false
-    const removal = worker(dir, ["down", "--fakes"], env).finally(
-      () => (done = true),
-    )
+    mongo.hold("dropDatabase")
+    const removal = worker(dir, ["down", "--fakes"], env)
     await waitFor(() => mongo.calls("dropDatabase").length)
-    let answers = 0
-    while (!done) {
-      const signal = AbortSignal.timeout(2500)
+    for (let answers = 0; answers < 20; answers++) {
+      const signal = AbortSignal.timeout(10_000)
       assert.ok((await fetch(`${url}/health`, { signal })).ok)
-      answers++
       await sleep(50)
     }
-    assert.ok(answers > 10, `${answers} answers`)
+    assert.ok(readSets(dir).fakes, "the removal still runs")
+    mongo.release()
     await ok(removal)
     assert.deepEqual(Object.keys(readSets(dir)), ["development"])
+  })
+})
+
+describe("an env whose record is gone", { concurrency: true }, () => {
+  // Nothing writes the record again while a connection stays open.
+  async function unrecorded(t, mode) {
+    const { mongo, env } = stubbedMongo()
+    const dir = checkout()
+    const [first, last] = [["up"], ["up", "--fakes"]]
+    for (const args of mode === "fakes" ? [first, last] : [last, first])
+      await ok(worker(dir, args, env))
+    const { pid, services } = await settledRuntime(dir)
+    const browser = connect(services.web.port, "127.0.0.1")
+    browser.on("error", () => {})
+    t.after(() => browser.destroy())
+    await waitFor(() => runtime(dir).idleSince === null)
+    rmSync(join(dir, ".worker", "runtime.json"))
+    return { mongo, env, dir, pid, sets: readSets(dir) }
+  }
+
+  for (const mode of ["development", "fakes"]) {
+    test(`down stops ${mode} and removes all data`, async (t) => {
+      const { mongo, env, dir, pid } = await unrecorded(t, mode)
+      await ok(worker(dir, ["down"], env))
+      assert.ok(!isAlive(pid))
+      assert.deepEqual(readSets(dir), {})
+      assert.deepEqual(mongo.databases(), [])
+    })
+
+    test(`down --keep stops ${mode} and keeps all data`, async (t) => {
+      const { mongo, env, dir, pid, sets } = await unrecorded(t, mode)
+      await ok(worker(dir, ["down", "--keep"], env))
+      assert.ok(!isAlive(pid))
+      assert.deepEqual(
+        Object.values(readSets(dir)).map(({ id, ready }) => [id, ready]),
+        Object.values(sets).map(({ id }) => [id, true]),
+      )
+      assert.equal(mongo.databases().length, 2)
+    })
+  }
+
+  test("down --fakes stops the fakes and removes them only", async (t) => {
+    const { mongo, env, dir, pid, sets } = await unrecorded(t, "fakes")
+    await ok(worker(dir, ["down", "--fakes"], env))
+    assert.ok(!isAlive(pid))
+    assert.deepEqual(readSets(dir), { development: sets.development })
+    assert.deepEqual(mongo.databases(), [sets.development.id])
+  })
+
+  test("down --fakes and up leave development alone, and say how to stop it", async (t) => {
+    const { env, dir, pid, sets } = await unrecorded(t, "development")
+    for (const args of [["down", "--fakes"], ["up"], ["up", "--fakes"]]) {
+      const { code, stderr } = await worker(dir, args, env)
+      assert.equal(code, 1)
+      assert.match(
+        stderr,
+        /^The record .* of the development env .* is gone.*`worker down --keep`/,
+      )
+      assert.ok(isAlive(pid))
+      assert.deepEqual(readSets(dir), sets)
+    }
   })
 })
 
@@ -1059,7 +1132,11 @@ describe(
         await sleep(delayMs)
         child.kill("SIGKILL")
         for (const pid of [old, liveSupervisor(dir)])
-          if (pid && isAlive(pid)) process.kill(pid, "SIGKILL")
+          try {
+            if (pid) process.kill(pid, "SIGKILL")
+          } catch (error) {
+            assert.equal(error.code, "ESRCH")
+          }
         await done
         await assertResumed(dir, id)
       })
@@ -1187,25 +1264,32 @@ describe(
 
     for (const args of [["down"], ["down", "--fakes"]])
       test(`${args.join(" ")} waits for a Postgres database still being created`, async (t) => {
-        const { url, creating, close } = await slowCreation()
+        const { url, creating, release, close } = await slowCreation()
         t.after(close)
         const env = { ...DATA, FIXTURE_POSTGRES_URL: url }
         const dir = checkout()
         const up = worker(dir, ["up", "--fakes"], env)
         await waitFor(() => creating.length)
         const { id } = readSets(dir).fakes
-        await ok(worker(dir, args, env))
+        const down = worker(dir, args, env)
+        await waitFor(() => runtime(dir).status !== "starting")
+        // Time to drop too early.
+        await Promise.race([down, sleep(2000)])
+        await release()
+        await ok(down)
         await up
-        await sleep(2500)
+        assert.equal(creating.length, 1)
         assert.deepEqual(readSets(dir), {})
         assert.equal(await exists(id), false)
       })
 
-    // Postgres behind a relay that creates databases late, whether or not their
-    // client still waits.
+    // Postgres behind a relay that creates databases only once released, whether or
+    // not their client still waits. The release ends once they are created.
     async function slowCreation() {
       const { port } = new URL(POSTGRES)
       const creating = []
+      let open
+      const released = new Promise((done) => (open = done))
       const server = createServer({ allowHalfOpen: true }, (client) => {
         const upstream = connect(Number(port), "127.0.0.1")
         for (const socket of [client, upstream]) socket.on("error", () => {})
@@ -1213,8 +1297,8 @@ describe(
         let sent = Promise.resolve()
         client.on("data", (chunk) => {
           if (chunk.includes("CREATE DATABASE")) {
-            creating.push(chunk)
-            sent = sleep(2000)
+            creating.push(once(upstream, "close"))
+            sent = released
           }
           void sent.then(() => upstream.write(chunk))
         })
@@ -1224,7 +1308,15 @@ describe(
       await once(server.listen(0, "127.0.0.1"), "listening")
       const url = new URL(POSTGRES)
       url.port = server.address().port
-      return { url: url.href, creating, close: () => server.close() }
+      const release = () => {
+        open()
+        return Promise.all(creating)
+      }
+      const close = () => {
+        open()
+        server.close()
+      }
+      return { url: url.href, creating, release, close }
     }
 
     // Postgres behind a relay that can leave new clients without an answer, or

@@ -30,8 +30,10 @@ const EXEC_LIMIT_S = 30
 // SIGKILL comes second: on its own it ends timeout(1) too, which leaves a zombie in
 // the container.
 const TIMEOUT = ["timeout", "-k", "5", String(EXEC_LIMIT_S)]
-// 124 from GNU, 143 from BusyBox, 137 after SIGKILL.
-const TIMED_OUT = [124, 143, 137]
+// 124 from GNU, 143 from BusyBox.
+const TIMED_OUT = [124, 143]
+// Also what a lack of memory gives.
+const KILLED = 137
 
 // The container ends a command first: killing `docker` alone would leave the
 // command running in there.
@@ -61,6 +63,10 @@ async function dockerExec(container, args) {
   if (timedOut || TIMED_OUT.includes(code))
     throw new ResourceError(
       `${args[0]} in ${container} did not finish within ${EXEC_LIMIT_S} s`,
+    )
+  if (code === KILLED)
+    throw new ResourceError(
+      `${args[0]} in ${container} was killed, by its time limit or for lack of memory`,
     )
   if (!ok)
     throw new ResourceError(

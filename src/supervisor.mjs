@@ -182,7 +182,11 @@ function armIdle() {
 }
 
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"])
-  process.on(signal, () => void cleanup())
+  process.on(signal, () => {
+    void cleanup()
+    // Tells the command that sent it, even when the record was deleted.
+    save({})
+  })
 
 // Data is kept before anything stops, so a switch interrupted at any point
 // leaves it to the next `worker up`. An env that never ran has none to keep.
