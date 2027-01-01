@@ -70,6 +70,34 @@ function assertSameOrigin(dir, before) {
     assert.equal(runtime(dir).services.web.origin, origin)
 }
 
+// Starts `worker down --fakes` and holds its removal back at the last moment,
+// once it has found that nothing runs and before it takes the lock.
+async function pausedRemoval(dir, env) {
+  const [hook, paused, resume] = ["hook.mjs", "paused", "resume"].map((name) =>
+    join(dir, name),
+  )
+  writeFileSync(
+    hook,
+    `import { existsSync, writeFileSync } from "node:fs"
+if (process.argv[3] === "remove") {
+  writeFileSync(${JSON.stringify(paused)}, "")
+  const until = Date.now() + 60_000
+  while (!existsSync(${JSON.stringify(resume)}) && Date.now() < until)
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
+}
+`,
+  )
+  const { done } = startWorker(dir, ["down", "--fakes"], {
+    ...env,
+    NODE_OPTIONS: `--import=${hook}`,
+  })
+  await waitFor(() => existsSync(paused))
+  return () => {
+    writeFileSync(resume, "")
+    return done
+  }
+}
+
 describe("worker up with paid services", { concurrency: true }, () => {
   test("a paid service is real when its key is set", async () => {
     const dir = checkout()
@@ -394,6 +422,134 @@ describe("--fakes never lets a key out", { concurrency: true }, () => {
   })
 })
 
+describe("down --fakes", { concurrency: true }, () => {
+  const DOWN = ["down", "--fakes"]
+  async function bothKept() {
+    const dir = checkout()
+    await ok(worker(dir, ["up"], MODES))
+    await ok(worker(dir, ["up", "--fakes"], MODES))
+    return { dir, development: readSets(dir).development }
+  }
+
+  test("says so when there is nothing to remove, and leaves development alone", async () => {
+    const dir = checkout()
+    assert.match(await ok(worker(dir, DOWN, MODES)), /nothing to remove/)
+    await ok(worker(dir, ["up"], MODES))
+    const { pid } = runtime(dir)
+    assert.match(await ok(worker(dir, DOWN, MODES)), /nothing to remove/)
+    assert.equal(liveSupervisor(dir), pid)
+    await ok(worker(dir, ["down", "--keep"], MODES))
+    const sets = readSets(dir)
+    assert.match(await ok(worker(dir, DOWN, MODES)), /nothing to remove/)
+    assert.deepEqual(readSets(dir), sets)
+  })
+
+  test("stops running fakes and removes them, kept before or not", async () => {
+    const { dir, development } = await bothKept()
+    assert.match(
+      await ok(worker(dir, DOWN, MODES)),
+      /Removed the data of fakes/,
+    )
+    assert.equal(liveSupervisor(dir), undefined)
+    assert.deepEqual(readSets(dir), { development })
+    await ok(worker(dir, ["up", "--fakes"], MODES))
+    await ok(worker(dir, ["down", "--keep"], MODES))
+    await ok(worker(dir, ["up", "--fakes"], MODES))
+    assert.ok(readSets(dir).fakes.ready)
+    await ok(worker(dir, DOWN, MODES))
+    assert.equal(liveSupervisor(dir), undefined)
+    assert.deepEqual(readSets(dir), { development })
+  })
+
+  test("removes kept fakes while development runs on, for good", async () => {
+    const { dir, development } = await bothKept()
+    await ok(worker(dir, ["up"], MODES))
+    const { pid, id } = runtime(dir)
+    await ok(worker(dir, DOWN, MODES))
+    assert.equal(liveSupervisor(dir), pid)
+    assert.equal((await images(dir)).key, "")
+    assert.deepEqual(readSets(dir), { development })
+    await ok(worker(dir, ["down", "--keep"], MODES))
+    assert.deepEqual(readSets(dir), { development })
+    await ok(worker(dir, ["up"], MODES))
+    assert.equal(runtime(dir).id, id)
+  })
+
+  test("development started just before the removal runs on", async () => {
+    const dir = checkout()
+    await ok(worker(dir, ["up", "--fakes"], MODES))
+    await ok(worker(dir, ["down", "--keep"], MODES))
+    const resume = await pausedRemoval(dir, MODES)
+    await ok(worker(dir, ["up"], MODES))
+    const { pid, id } = runtime(dir)
+    await ok(resume())
+    assert.equal(liveSupervisor(dir), pid)
+    assert.equal((await images(dir)).key, "")
+    const { development, ...others } = readSets(dir)
+    assert.equal(development.id, id)
+    assert.deepEqual(others, {})
+  })
+
+  test("waits for a switch to development, which then runs on", async () => {
+    const { dir, development } = await bothKept()
+    const fakes = runtime(dir).pid
+    // Stopped, the supervisor can take neither request yet.
+    process.kill(fakes, "SIGSTOP")
+    const up = worker(dir, ["up"], MODES)
+    await waitFor(() => handOverRequest(dir) === fakes)
+    const down = worker(dir, DOWN, MODES)
+    await sleep(500)
+    process.kill(fakes, "SIGCONT")
+    await ok(up)
+    await ok(down)
+    assert.equal(runtime(dir).status, "running")
+    assert.equal(runtime(dir).id, development.id)
+    assert.deepEqual(readSets(dir), { development })
+  })
+
+  test("changes nothing when an older supervisor runs development", async () => {
+    const { dir } = await bothKept()
+    await ok(worker(dir, ["up"], MODES))
+    const sets = readSets(dir)
+    const { removesFakes: _, ...older } = runtime(dir)
+    writeRuntime(dir, older)
+    const { code, stderr } = await worker(dir, DOWN, MODES)
+    assert.equal(code, 1)
+    assert.match(stderr, /Nothing was changed/)
+    assert.equal(liveSupervisor(dir), older.pid)
+    assert.deepEqual(readSets(dir), sets)
+    await ok(worker(dir, ["down", "--keep"], MODES))
+    await ok(worker(dir, DOWN, MODES))
+    assert.deepEqual(readSets(dir), { development: sets.development })
+  })
+
+  test("stops the services killed fakes left, never those of development", async () => {
+    for (const [mode, args] of [
+      ["fakes", ["up", "--fakes"]],
+      ["development", ["up"]],
+    ]) {
+      const { dir } = await bothKept()
+      await ok(worker(dir, args, MODES))
+      const { pid } = runtime(dir)
+      const orphans = servicePids(dir)
+      process.kill(pid, "SIGKILL")
+      await waitFor(() => !isAlive(pid))
+      await ok(worker(dir, DOWN, MODES))
+      assert.ok(orphans.every((pid) => isAlive(pid) === (mode !== "fakes")))
+      assert.deepEqual(Object.keys(readSets(dir)), ["development"])
+    }
+  })
+
+  test("is refused with --keep", async () => {
+    const { dir } = await bothKept()
+    const { pid } = runtime(dir)
+    const { code, stderr } = await worker(dir, [...DOWN, "--keep"], MODES)
+    assert.equal(code, 1)
+    assert.match(stderr, /without --keep/)
+    assert.equal(liveSupervisor(dir), pid)
+  })
+})
+
 describe("switching requests", { concurrency: true }, () => {
   test("up waits for a switch whose command was killed, then starts its mode", async () => {
     const dir = checkout()
@@ -638,6 +794,55 @@ describe(
         worker(dir, ["up", "--fakes", "--fresh"], DATA),
       ])
       await assertResumed(dir, id)
+    })
+
+    test("development started just before down --fakes removes keeps its data", async () => {
+      const dir = checkout()
+      await ok(worker(dir, ["up", "--fakes"], DATA))
+      const fakes = runtime(dir).id
+      await ok(worker(dir, ["down", "--keep"], DATA))
+      const resume = await pausedRemoval(dir, DATA)
+      await ok(worker(dir, ["up"], DATA))
+      const { pid, id } = runtime(dir)
+      await write(id, "written")
+      await ok(resume())
+      assert.equal(liveSupervisor(dir), pid)
+      assert.deepEqual(await read(id), WRITTEN)
+      assert.equal(await exists(fakes), false)
+    })
+
+    test("development data survives down --fakes amid other commands", async () => {
+      const { dir, id } = await developed()
+      await Promise.all([
+        worker(dir, ["up", "--fakes"], DATA),
+        worker(dir, ["down", "--fakes"], DATA),
+        worker(dir, ["up"], DATA),
+        worker(dir, ["down", "--fakes"], DATA),
+      ])
+      await ok(worker(dir, ["down", "--fakes"], DATA))
+      assert.deepEqual(Object.keys(readSets(dir)), ["development"])
+      await assertResumed(dir, id)
+    })
+
+    test("down --fakes fails while Postgres does not answer, then removes them", async () => {
+      const { env: shared, proxy, reopen } = await closablePostgres()
+      const env = { ...shared, FIXTURE_NAME: "modes-fakes-outage" }
+      const { dir, id } = await developed(env)
+      await ok(worker(dir, ["up", "--fakes"], env))
+      const fakes = runtime(dir).id
+      await ok(worker(dir, ["up"], env))
+      const { pid } = runtime(dir)
+      proxy.close()
+      const { code, stderr } = await worker(dir, ["down", "--fakes"], env)
+      assert.equal(code, 1)
+      assert.match(stderr, /stays on record/)
+      const reopened = await reopen()
+      await ok(worker(dir, ["down", "--fakes"], env))
+      assert.equal(liveSupervisor(dir), pid)
+      assert.deepEqual(await read(id), WRITTEN)
+      assert.equal(await exists(fakes), false)
+      await ok(worker(dir, ["down"], env))
+      reopened.close()
     })
 
     // Postgres behind a port the test can close, then open again.

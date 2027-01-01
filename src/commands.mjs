@@ -21,10 +21,12 @@ import { StackError, ensureStack } from "./stack.mjs"
 import {
   LOCK_HELD_EXIT_CODE,
   SUPERVISOR_SCRIPT,
+  fakesRemovalRequest,
   handOverRequest,
   liveSupervisor,
   protectState,
   readRuntime,
+  requestFakesRemoval,
   requestHandOver,
   stateDir,
 } from "./state.mjs"
@@ -324,6 +326,82 @@ async function stopAndKeep(root) {
   return 0
 }
 
+const removeData = (root, ...only) =>
+  spawnSync(process.execPath, [supervisorPath, root, "remove", ...only], {
+    cwd: root,
+    stdio: "inherit",
+  }).status
+
+const removalFailed = (command) =>
+  `Some data could not be removed and stays on record; run \`${command}\` again to retry. If its server is gone for good, delete its entry from .worker/sets.json.`
+const CANNOT_REMOVE_FAKES =
+  "An older version of worker-env started the development env that runs, and cannot remove the fakes meanwhile. Nothing was changed. Stop that env first, with `worker down --keep` to keep its data."
+
+// Asks the supervisor of development to remove the fakes, and waits until it did,
+// could not, or stopped.
+async function askToRemoveFakes(root, pid) {
+  if (liveSupervisor(root) !== pid) return
+  requestFakesRemoval(root, pid)
+  process.kill(pid, "SIGUSR2")
+  const deadline = Date.now() + 60_000
+  while (isAlive(pid) && fakesRemovalRequest(root) === pid) {
+    if (Date.now() > deadline)
+      throw new Error(`Supervisor ${pid} did not remove the fakes in time`)
+    await sleep(100)
+  }
+}
+
+// Whoever holds the lock removes the fakes: their own supervisor as it stops, the
+// one of development while it runs, or else a process started for it. So what
+// runs is never judged at one moment and removed at another. A supervisor has one
+// mode for life, hence stopping the one of the fakes never stops development.
+async function removeFakes(root) {
+  let found = false
+  for (;;) {
+    protectState(root)
+    const fakes = readSets(root)[FAKES]
+    const pid = liveSupervisor(root)
+    const runtime = pid && readRuntime(root)
+    if (pid && runtime?.pid !== pid) {
+      await sleep(100)
+      continue
+    }
+    if (runtime?.mode === FAKES) {
+      found = true
+      await stopEnv(root, pid)
+      continue
+    }
+    if (!fakes) {
+      console.log(
+        found
+          ? "Removed the data of fakes"
+          : `No fakes run or are kept in ${root}; nothing to remove`,
+      )
+      return 0
+    }
+    found = true
+    if (pid) {
+      if (!runtime.removesFakes) {
+        console.error(CANNOT_REMOVE_FAKES)
+        return 1
+      }
+      if (!(await existingEnv(root))) continue
+      await askToRemoveFakes(root, pid)
+      if (!isAlive(pid) || readSets(root)[FAKES]?.id !== fakes.id) continue
+      console.error("Its supervisor says why in .worker/supervisor.log")
+    } else {
+      const status = removeData(root, FAKES)
+      if (status === 0) continue
+      if (status === LOCK_HELD_EXIT_CODE) {
+        await sleep(200)
+        continue
+      }
+    }
+    console.error(removalFailed("worker down --fakes"))
+    return 1
+  }
+}
+
 // Versions without sets recorded neither the resources to drop nor a failed drop,
 // so only their state and log tell. Returns the id of an env of theirs whose
 // resources may remain.
@@ -340,14 +418,23 @@ function unconfirmedRemoval(root) {
 }
 
 export async function down(args) {
-  const unknown = args.filter((arg) => arg !== "--keep")
+  const unknown = args.filter((arg) => !["--keep", "--fakes"].includes(arg))
   if (unknown.length) {
     console.error(`Unknown option ${unknown.join(" ")}`)
     return 1
   }
+  const keep = args.includes("--keep")
+  const fakes = args.includes("--fakes")
+  if (keep && fakes) {
+    console.error(
+      "--fakes removes the data of the fakes: use it without --keep",
+    )
+    return 1
+  }
   const root = findRoot()
   protectState(root)
-  if (args.includes("--keep")) return stopAndKeep(root)
+  if (keep) return stopAndKeep(root)
+  if (fakes) return removeFakes(root)
   for (;;) {
     const pid = liveSupervisor(root)
     if (pid) await stopEnv(root, pid)
@@ -365,16 +452,10 @@ export async function down(args) {
       if (!pid) console.log(`No worker env runs in ${root}`)
       return 0
     }
-    const { status } = spawnSync(
-      process.execPath,
-      [supervisorPath, root, "remove"],
-      { cwd: root, stdio: "inherit" },
-    )
+    const status = removeData(root)
     if (status === LOCK_HELD_EXIT_CODE) continue
     if (status !== 0) {
-      console.error(
-        "Some data could not be removed and stays on record; run `worker down` again to retry. If its server is gone for good, delete its entry from .worker/sets.json.",
-      )
+      console.error(removalFailed("worker down"))
       return 1
     }
     console.log(`Removed the data of ${modes.join(" and ")}`)

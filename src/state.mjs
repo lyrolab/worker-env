@@ -19,7 +19,7 @@ import { commandLine, isAlive } from "./process.mjs"
 export const SUPERVISOR_SCRIPT = "supervisor.mjs"
 export const LOCK_HELD_EXIT_CODE = 3
 // What may follow the root, so that `/app` is not taken for `/app-2`.
-const SUPERVISOR_ARGS = /^( (development|fakes|remove)( fresh)?)?$/
+const SUPERVISOR_ARGS = /^( (development|fakes|remove)( (fresh|fakes))?)?$/
 
 export const newEnvId = (name) =>
   `${name}_worker_${randomBytes(6).toString("hex")}`
@@ -90,6 +90,18 @@ export const requestHandOver = (root, pid) =>
 
 export const withdrawHandOver = (root) =>
   rmSync(handOverFile(root), { force: true })
+
+// Names the supervisor asked to remove the fakes while it runs development.
+const fakesRemovalFile = (root) => join(root, ".worker", "remove-fakes.json")
+
+export const fakesRemovalRequest = (root) =>
+  readJson(fakesRemovalFile(root))?.pid
+
+export const requestFakesRemoval = (root, pid) =>
+  writeJson(fakesRemovalFile(root), { pid })
+
+export const withdrawFakesRemoval = (root) =>
+  rmSync(fakesRemovalFile(root), { force: true })
 
 const lockDir = (root) => join(root, ".worker", "dev.lock")
 
