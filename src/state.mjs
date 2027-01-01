@@ -65,19 +65,23 @@ export const readRuntime = (root) => readJson(runtimeFile(root))
 // Other processes read these files at any time, so they are replaced atomically,
 // never seen half written. The mode is set apart too, since a temporary file
 // left by a crash keeps its own.
-export function writeJson(file, value) {
-  const fd = openSync(`${file}.tmp`, "w", PRIVATE)
+export function writeJson(file, value, temporary = `${file}.tmp`) {
+  const fd = openSync(temporary, "w", PRIVATE)
   try {
     fchmodSync(fd, PRIVATE)
     writeFileSync(fd, `${JSON.stringify(value, null, 2)}\n`)
   } finally {
     closeSync(fd)
   }
-  renameSync(`${file}.tmp`, file)
+  renameSync(temporary, file)
 }
 
 export const writeRuntime = (root, runtime) =>
   writeJson(runtimeFile(root), runtime)
+
+// Commands that run at the same time may write the same request.
+const writeRequest = (file, pid) =>
+  writeJson(file, { pid }, `${file}.${process.pid}.tmp`)
 
 // Names the supervisor asked to stop and keep its data. It is written before
 // the signal, so another command sees the request whatever happens to this one.
@@ -86,7 +90,7 @@ const handOverFile = (root) => join(root, ".worker", "hand-over.json")
 export const handOverRequest = (root) => readJson(handOverFile(root))?.pid
 
 export const requestHandOver = (root, pid) =>
-  writeJson(handOverFile(root), { pid })
+  writeRequest(handOverFile(root), pid)
 
 export const withdrawHandOver = (root) =>
   rmSync(handOverFile(root), { force: true })
@@ -98,7 +102,7 @@ export const fakesRemovalRequest = (root) =>
   readJson(fakesRemovalFile(root))?.pid
 
 export const requestFakesRemoval = (root, pid) =>
-  writeJson(fakesRemovalFile(root), { pid })
+  writeRequest(fakesRemovalFile(root), pid)
 
 export const withdrawFakesRemoval = (root) =>
   rmSync(fakesRemovalFile(root), { force: true })

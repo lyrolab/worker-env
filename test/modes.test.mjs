@@ -70,6 +70,12 @@ function assertSameOrigin(dir, before) {
     assert.equal(runtime(dir).services.web.origin, origin)
 }
 
+// The record of a running env, once its supervisor has nothing left to write to it.
+async function settledRuntime(dir) {
+  await waitFor(() => runtime(dir).idleSince)
+  return runtime(dir)
+}
+
 // Starts `worker down --fakes` and holds its removal back at the last moment,
 // once it has found that nothing runs and before it takes the lock.
 async function pausedRemoval(dir, env) {
@@ -205,7 +211,7 @@ describe("worker up with paid services", { concurrency: true }, () => {
   test("status names the mode of an env an older version started", async () => {
     const dir = checkout()
     await ok(worker(dir, ["up"], MODES))
-    const { mode: _, ...older } = runtime(dir)
+    const { mode: _, ...older } = await settledRuntime(dir)
     writeRuntime(dir, older)
     const status = JSON.parse(await ok(worker(dir, ["status", "--json"])))
     assert.equal(status.status, "running")
@@ -511,7 +517,7 @@ describe("down --fakes", { concurrency: true }, () => {
     const { dir } = await bothKept()
     await ok(worker(dir, ["up"], MODES))
     const sets = readSets(dir)
-    const { removesFakes: _, ...older } = runtime(dir)
+    const { removesFakes: _, ...older } = await settledRuntime(dir)
     writeRuntime(dir, older)
     const { code, stderr } = await worker(dir, DOWN, MODES)
     assert.equal(code, 1)
@@ -583,6 +589,25 @@ describe("switching requests", { concurrency: true }, () => {
     assert.equal(runtime(dir).id, id)
     assert.ok(!isAlive(pid))
     assert.equal(handOverRequest(dir), undefined)
+  })
+
+  test("commands that ask at the same time do not fail", async () => {
+    const dir = checkout()
+    mkdirSync(join(dir, ".worker"))
+    const state = new URL("../src/state.mjs", import.meta.url).href
+    const ask = `
+      import { requestFakesRemoval, requestHandOver } from ${JSON.stringify(state)}
+      for (let i = 0; i < 1000; i++)
+        for (const request of [requestFakesRemoval, requestHandOver])
+          request(process.argv[1], 1)`
+    const codes = await Promise.all(
+      Array.from({ length: 4 }, () => {
+        const args = ["--input-type=module", "-e", ask, dir]
+        const child = spawn(process.execPath, args, { stdio: "ignore" })
+        return new Promise((done) => child.once("exit", done))
+      }),
+    )
+    assert.deepEqual(codes, [0, 0, 0, 0])
   })
 
   test("an env that cannot record its data keeps running", async () => {
