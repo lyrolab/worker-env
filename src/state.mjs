@@ -1,12 +1,16 @@
 import { randomBytes } from "node:crypto"
 import {
+  chmodSync,
+  closeSync,
   existsSync,
+  fchmodSync,
   mkdirSync,
-  statSync,
+  openSync,
   readFileSync,
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs"
 import { join } from "node:path"
@@ -25,6 +29,12 @@ export function stateDir(root) {
   mkdirSync(dir, { recursive: true })
   if (realpathSync(dir) !== dir)
     throw new Error(`${dir} must be a real directory of this checkout`)
+  for (const file of [runtimeFile(root), setsFile(root)])
+    try {
+      chmodSync(file, PRIVATE)
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error
+    }
   const ignore = join(dir, ".gitignore")
   if (!existsSync(ignore)) writeFileSync(ignore, "*\n")
   return dir
@@ -38,14 +48,24 @@ function readJson(file) {
   }
 }
 
+// Both hold the URLs of resources, credentials included.
+const PRIVATE = 0o600
 const runtimeFile = (root) => join(root, ".worker", "runtime.json")
+export const setsFile = (root) => join(root, ".worker", "sets.json")
 
 export const readRuntime = (root) => readJson(runtimeFile(root))
 
 // Other processes read these files at any time, so they are replaced atomically,
-// never seen half written.
+// never seen half written. The mode is set apart too, since a temporary file
+// left by a crash keeps its own.
 export function writeJson(file, value) {
-  writeFileSync(`${file}.tmp`, `${JSON.stringify(value, null, 2)}\n`)
+  const fd = openSync(`${file}.tmp`, "w", PRIVATE)
+  try {
+    fchmodSync(fd, PRIVATE)
+    writeFileSync(fd, `${JSON.stringify(value, null, 2)}\n`)
+  } finally {
+    closeSync(fd)
+  }
   renameSync(`${file}.tmp`, file)
 }
 

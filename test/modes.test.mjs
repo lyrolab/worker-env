@@ -22,6 +22,7 @@ import {
   handOverRequest,
   liveSupervisor,
   requestHandOver,
+  writeRuntime,
 } from "../src/state.mjs"
 import {
   checkout,
@@ -111,7 +112,7 @@ describe("worker up with paid services", { concurrency: true }, () => {
       await ok(worker(dir, ["up", "--fakes"], { ...MODES, ...KEY })),
       /Already running/,
     )
-    assert.equal(readSets(dir), undefined, "nothing was switched")
+    assert.equal(readSets(dir).fakes.ready, false, "nothing was switched")
   })
 
   test("each mode keeps its id and origins, and is set up once", async () => {
@@ -146,6 +147,18 @@ describe("worker up with paid services", { concurrency: true }, () => {
     assert.equal(runtime(dir).paidServices, undefined)
     await ok(worker(dir, ["up", "--fakes"], env))
     assert.equal(runtime(dir).mode, "fakes")
+  })
+
+  test("status names the mode of an env an older version started", async () => {
+    const dir = checkout()
+    await ok(worker(dir, ["up"], MODES))
+    const { mode: _, ...older } = runtime(dir)
+    writeRuntime(dir, older)
+    const status = JSON.parse(await ok(worker(dir, ["status", "--json"])))
+    assert.equal(status.status, "running")
+    assert.equal(status.mode, "development")
+    assert.deepEqual(status.kept, {})
+    assert.match(await ok(worker(dir, ["up"], MODES)), /Already running/)
   })
 
   test("refuses unknown options and --fresh on the development data", async () => {
@@ -425,7 +438,7 @@ describe(
       assert.match(stdout, /Removed the data of development and fakes/)
       assert.equal(await exists(id), false)
       assert.equal(await exists(fakes), false)
-      assert.equal(readSets(dir), undefined)
+      assert.deepEqual(readSets(dir), {})
     })
 
     test("--fresh empties the fakes only", async () => {
@@ -457,10 +470,14 @@ describe(
         assert.equal(code, 1)
         assert.match(stderr, /The development data .* is kept/)
         const broken = runtime(dir).id
-        await assertResumed(dir, id)
-        await ok(worker(dir, ["up", "--fakes"], DATA))
-        assert.notEqual(runtime(dir).id, broken, "a half set up set is redone")
         if (broken !== id) assert.equal(await exists(broken), false)
+        assert.deepEqual(Object.keys(readSets(dir)), ["development"])
+        assert.deepEqual(await status(dir), {
+          status: "stopped",
+          mode: undefined,
+          kept: { development: id },
+        })
+        await assertResumed(dir, id)
       })
 
     test("development data survives a failed switch back", async () => {
@@ -489,7 +506,7 @@ describe(
         const { dir, id } = await developed()
         const old = runtime(dir).pid
         const { child, done } = startWorker(dir, ["up", "--fakes"], DATA)
-        await waitFor(() => readSets(dir))
+        await waitFor(() => readSets(dir).development?.ready)
         await sleep(delayMs)
         child.kill("SIGKILL")
         for (const pid of [old, liveSupervisor(dir)])
@@ -501,7 +518,7 @@ describe(
     test("development data survives when only the command is killed", async () => {
       const { dir, id } = await developed()
       const { child, done } = startWorker(dir, ["up", "--fakes"], DATA)
-      await waitFor(() => readSets(dir))
+      await waitFor(() => readSets(dir).development?.ready)
       child.kill("SIGKILL")
       await done
       await assertResumed(dir, id)
@@ -526,13 +543,73 @@ describe(
       await assertResumed(dir, id)
     })
 
-    test("development data survives a switch while Postgres does not answer", async () => {
+    // Postgres behind a port the test can close, then open again.
+    async function closablePostgres() {
       const { hostname, port } = new URL(POSTGRES)
       assert.match(hostname, /^(localhost|127\.0\.0\.1)$/)
       const proxy = await passThrough(Number(port), () => {})
       const url = new URL(POSTGRES)
       url.port = proxy.port
-      const env = { ...DATA, FIXTURE_POSTGRES_URL: url.href }
+      return {
+        env: { ...DATA, FIXTURE_POSTGRES_URL: url.href },
+        proxy,
+        reopen: () => passThrough(Number(port), () => {}, proxy.port),
+      }
+    }
+
+    test("down before any switch fails while Postgres does not answer, then removes the data", async () => {
+      const { env, proxy, reopen } = await closablePostgres()
+      const { dir, id } = await developed(env)
+      proxy.close()
+      const failed = await worker(dir, ["down"], env)
+      assert.equal(failed.code, 1)
+      assert.match(failed.stderr, /stays on record/)
+      const { stdout } = await worker(dir, ["status", "--json"], env)
+      assert.deepEqual(JSON.parse(stdout).leftover, { development: id })
+      assert.ok(await exists(id))
+      const back = await reopen()
+      await ok(worker(dir, ["down"], env))
+      back.close()
+      assert.equal(await exists(id), false)
+      assert.deepEqual(readSets(dir), {})
+    })
+
+    for (const args of [["up"], ["up", "--fakes"]])
+      test(`down removes what a first ${args.join(" ")} left when its supervisor was killed`, async () => {
+        const dir = checkout()
+        await ok(worker(dir, args, DATA))
+        const { id, pid } = runtime(dir)
+        const orphans = servicePids(dir)
+        process.kill(pid, "SIGKILL")
+        await waitFor(() => !isAlive(pid))
+        assert.ok(orphans.every(isAlive))
+        await ok(worker(dir, ["down"], DATA))
+        assert.ok(orphans.every((orphan) => !isAlive(orphan)))
+        assert.equal(await exists(id), false)
+      })
+
+    test("kept data is not resumed on another address, and stays removable", async () => {
+      const { dir, id } = await developed()
+      await ok(worker(dir, ["down", "--keep"], DATA))
+      const saved = readSets(dir)
+      const other = new URL(REDIS)
+      other.pathname = "/2"
+      const moved = { ...DATA, FIXTURE_REDIS_URL: other.href }
+      const { code, stderr } = await worker(dir, ["up"], moved)
+      assert.equal(code, 1)
+      assert.match(
+        stderr,
+        /cache \(redis at [^ ]*\/0\).* now has cache \(redis at [^ ]*\/2\).*Run with the config and variables it was created with/,
+      )
+      assert.deepEqual(readSets(dir), saved)
+      await assertResumed(dir, id)
+      await ok(worker(dir, ["down", "--keep"], DATA))
+      await ok(worker(dir, ["down"], moved))
+      assert.equal(await exists(id), false)
+    })
+
+    test("development data survives a switch while Postgres does not answer", async () => {
+      const { env, proxy } = await closablePostgres()
       const { dir, id } = await developed(env)
       proxy.close()
       const { code, stderr } = await worker(dir, ["up", "--fakes"], env)
@@ -574,6 +651,16 @@ describe(
       assert.equal(await exists(id), false)
     })
 
+    test("a copy of a checkout that keeps no data starts an env of its own", async () => {
+      const { dir, id } = await developed()
+      const copy = checkout()
+      cpSync(join(dir, ".worker"), join(copy, ".worker"), { recursive: true })
+      await ok(worker(copy, ["up"], DATA))
+      assert.notEqual(runtime(copy).id, id)
+      await ok(worker(copy, ["down"], DATA))
+      assert.deepEqual(await read(id), WRITTEN)
+    })
+
     test("a copied checkout cannot reach the data of the original", async () => {
       const { dir, id } = await developed()
       await ok(worker(dir, ["up", "--fakes"], DATA))
@@ -606,13 +693,13 @@ describe(
       assert.equal(code, 1)
       assert.match(
         stderr,
-        /created with the resources cache \(redis\), db \(postgres\), and the config now has none/,
+        /created with the resources cache \(redis at .*\), db \(postgres at .*\), and the config now has none/,
       )
       assert.deepEqual(await read(id), WRITTEN)
       await ok(worker(dir, ["down"], MODES))
       assert.equal(await exists(id), false)
       assert.equal(await exists(fakes), false)
-      assert.equal(readSets(dir), undefined)
+      assert.deepEqual(readSets(dir), {})
     })
 
     describe("a caller puts the env back as it was", () => {

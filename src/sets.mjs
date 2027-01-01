@@ -1,19 +1,17 @@
-// The data of an env that outlives its supervisor: one set per mode, each an
-// env id with the resources and ports it was created with. `.worker/sets.json`
-// exists from the first hand-over on. While it names an id, no failure, signal
-// or other checkout drops that id's resources. It records the checkout it
-// belongs to, so a copied `.worker` never reaches the original's data.
+// The data of an env: one set per mode in `.worker/sets.json`, each an env id
+// with the resources and ports it was created with, named from before its
+// creation until all of it is dropped. A `ready` set is kept: the next
+// `worker up` resumes it, and no failure, signal or other checkout drops it. Any
+// other set goes with its supervisor. The file records the checkout it belongs
+// to, so a copied `.worker` never reaches the original's data.
 import { readFileSync, rmSync } from "node:fs"
-import { join } from "node:path"
 import { provider } from "./resources.mjs"
-import { writeJson } from "./state.mjs"
+import { setsFile, writeJson } from "./state.mjs"
 
 export const DEVELOPMENT = "development"
 export const FAKES = "fakes"
 
 export class SetsError extends Error {}
-
-const setsFile = (root) => join(root, ".worker", "sets.json")
 
 // Any problem but an absent file throws: reading it as "no sets" would start a
 // new set and lose track of the development data.
@@ -23,14 +21,16 @@ export function readSets(root) {
   try {
     text = readFileSync(file, "utf8")
   } catch (error) {
-    if (["ENOENT", "ENOTDIR"].includes(error.code)) return undefined
+    if (["ENOENT", "ENOTDIR"].includes(error.code)) return {}
     throw error
   }
   const saved = JSON.parse(text)
-  if (saved.root !== root)
+  if (saved.root !== root) {
+    if (!Object.values(saved.sets).some(({ ready }) => ready)) return {}
     throw new SetsError(
       `${file} names the data of ${saved.root}, not of this checkout. Delete ${file} if this checkout is a copy.`,
     )
+  }
   return saved.sets
 }
 
@@ -39,18 +39,26 @@ export function writeSets(root, sets) {
   else rmSync(setsFile(root), { force: true })
 }
 
-// The ids of the data a next `worker up` resumes, by mode.
-export const keptData = (root) =>
+const idsByMode = (sets, wanted) =>
   Object.fromEntries(
-    Object.entries(readSets(root) ?? {})
-      .filter(([, { ready }]) => ready)
+    Object.entries(sets)
+      .filter(([, { ready }]) => Boolean(ready) === wanted)
       .map(([mode, { id }]) => [mode, id]),
   )
+
+// The ids by mode of what the sets hold besides the env that runs: `kept` is
+// resumed by the next `worker up`, `leftover` could not be dropped yet.
+export function otherData(root, running) {
+  const { [running]: _, ...sets } = readSets(root)
+  return { kept: idsByMode(sets, true), leftover: idsByMode(sets, false) }
+}
 
 // What cannot be read, such as another user's checkout, may be kept data.
 export function keepsSet(root, id) {
   try {
-    return Object.values(readSets(root) ?? {}).some((set) => set.id === id)
+    return Object.values(readSets(root)).some(
+      (set) => set.ready && set.id === id,
+    )
   } catch {
     return true
   }
@@ -63,7 +71,7 @@ export const providers = (resources) =>
   }))
 
 // Resolves to whether every resource was dropped.
-export async function dropResources(id, resources) {
+async function dropResources(id, resources) {
   let dropped = true
   for (const { name, resource } of [...resources].reverse())
     await resource.drop(id).catch((error) => {
@@ -77,7 +85,7 @@ export async function dropResources(id, resources) {
 // set is marked unusable first, so a removal interrupted halfway is never
 // resumed as if its data were whole, and stays named until all is dropped.
 export async function removeSet(root, mode) {
-  const set = readSets(root)?.[mode]
+  const set = readSets(root)[mode]
   if (!set) return true
   writeSets(root, { ...readSets(root), [mode]: { ...set, ready: false } })
   if (!(await dropResources(set.id, providers(set.resources)))) return false

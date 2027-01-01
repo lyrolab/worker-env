@@ -18,11 +18,11 @@ npx worker verify -- pnpm test   # run a heavy command once a host-wide slot is 
 
 The commands find `worker.config.mjs` in the current directory or its nearest parent; that directory is the checkout.
 
-- `worker up` runs the `install` steps, starts a detached supervisor, waits until every service answers its health path, prints the URLs and exits 0. When the checkout already has a live env in the same [mode](#real-or-fake-services), it prints that env and exits 0 without installing. A failed install, setup step or service start exits 1 with the error and leaves no service running. It removes the data of an env that was never switched or kept; otherwise it [keeps](#kept-data) what it had.
+- `worker up` runs the `install` steps, starts a detached supervisor, waits until every service answers its health path, prints the URLs and exits 0. When the checkout already has a live env in the same [mode](#real-or-fake-services), it prints that env and exits 0 without installing. A failed install, setup step or service start exits 1 with the error and leaves no service running. It removes the data it created, and leaves [kept data](#kept-data) in place.
 - `worker up` first starts the [shared stack](#shared-stack) when the config declares one, then [collects](#idle-stop-and-collection) envs whose supervisor died.
-- `worker status` exits 0 when the env runs, 1 otherwise. It shows the time left before the env stops for idleness; `--json` adds it as `idleStopInMs` (`null` while connections are open). It also shows [kept data](#kept-data).
+- `worker status` exits 0 when the env runs, 1 otherwise. It shows the time left before the env stops for idleness; `--json` adds it as `idleStopInMs` (`null` while connections are open). It also shows [kept data](#kept-data) (`kept`) and data that could not be removed (`leftover`), as ids by mode.
 - `worker up --fakes` starts the env with fakes, or switches a live one to them; `worker up` switches it back. `--fakes --fresh` empties the data of the fakes first.
-- `worker down` stops the env, removes the data of both modes and exits 0, also when none runs. It exits 1 when some data could not be removed, which then stays on record for the next `worker down`.
+- `worker down` stops the env, removes the data of both modes and exits 0, also when none runs. It also stops services that a killed supervisor left running. It exits 1 when some data could not be removed, which then stays on record for the next `worker down`.
 - `worker down --keep` stops the env and keeps its data.
 
 Each checkout runs at most one env; separate checkouts (clones or worktrees) run side by side.
@@ -36,7 +36,7 @@ Each checkout runs at most one env; separate checkouts (clones or worktrees) run
 - A service with `browser: true` gets the origin `http://<host>:<port>`, where the host is the env id with `-` in place of `_`, then `.<name>.localhost` (`${host}`). Browsers resolve `*.localhost` to loopback and treat it as a secure context, so cookies and storage never mix with another env. Other services' origin is their loopback URL.
 - State lives in `.worker/` at the checkout root, which ignores itself in git:
   - `runtime.json`: id, supervisor pid, `mode` (`development` or `fakes`), status (`starting`, `running`, `stopping`, `stopped`, `failed`), the error that stopped the env, `stoppedBy: "idle"` after an idle stop, `paidServices` (each one's `key` variable and `state`, `real` or `fake`, when the config names some), the idle timeout and `idleSince` (when the last connection closed, `null` while one is open), and each service's port, private port, URL, origin, pid and log.
-  - `sets.json`: the [kept data](#kept-data) of each mode: its id, ports, resources with their URLs, and whether it ever ran; also the checkout it belongs to.
+  - `sets.json`: the data of each mode, from its creation until all of it is removed: id, ports, resources with their URLs and keys, and whether it is [kept](#kept-data); also the checkout it belongs to. Like `runtime.json`, it holds credentials, so only its owner can read it.
   - `hand-over.json`: the supervisor last asked to stop and keep its data.
   - `<service>.log`, `install.log`, `setup.log`, `supervisor.log`.
   - `dev.lock`: held by the live supervisor.
@@ -182,7 +182,7 @@ paidServices: {
 - `fake` values are added to every setup step and service, over their own `env`. They accept the variables of `setup`, except those of a `fakesOnly` service: a missing key also needs the fake in development.
 - The `key` variable of a fake service is empty unless `fake` gives it a value, so an app that reads its own `.env` file does not find a real key there. A service that refuses to boot without a key needs a dummy one in `fake`.
 - Only the environment counts. When the key lives in a file, load it at the top of `worker.config.mjs` with `process.loadEnvFile(path)`; a real service then inherits it like any other variable.
-- With `--fakes`, every `key` variable is emptied before the config loads, so install steps, compose, the supervisor, and variables the config copies from it never hold the key. To learn the names, the config first loads in a process of its own whose output is discarded. A config that gives a `key` variable a value by itself is refused. A copy of the key that the caller exports under an undeclared name is not hidden.
+- With `--fakes`, every `key` variable is emptied before the config loads, so install steps, compose, the supervisor, and variables the config copies from it never hold the key. To learn the names, the config first loads in a process of its own, with the real keys and its output discarded. `worker up` and the supervisor load it again, so `worker.config.mjs` must not write a key to disk or send it anywhere. A config that gives a `key` variable a value by itself is refused. A copy of the key that the caller exports under an undeclared name is not hidden.
 - `--fakes` works without `paidServices` too: the env then runs on the data of the fakes, with its `fakesOnly` services.
 
 #### Switching
@@ -193,21 +193,24 @@ A switch stops the services and starts them again on the other mode's data: anot
 
 The data of an env is kept from its first switch or `worker down --keep` on. Until then, any stop removes it.
 
-| Event                                                  | Kept data                                                                                                                 |
-| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
-| Switch, `worker down --keep`                           | both modes stay                                                                                                           |
-| Failed start, crash, signal, killed supervisor, reboot | both modes stay, as the services left them, except a mode that never reached `running`: the next start of it begins empty |
-| [Idle stop](#idle-stop-and-collection)                 | the mode that was running is removed, the other stays                                                                     |
-| `worker up --fakes --fresh`                            | the fakes are removed, development stays                                                                                  |
-| `worker down`                                          | both modes are removed                                                                                                    |
-| The checkout, or its `.worker/sets.json`, is deleted   | both modes are removed by the next `worker up` on this host of a checkout with the same resources and `name`              |
+| Event                                                                   | Kept data                                                                                                    |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| Switch, `worker down --keep`                                            | both modes stay                                                                                              |
+| Crash, signal, killed supervisor, reboot                                | both modes stay, as the services left them                                                                   |
+| Failed start                                                            | both modes stay; data the failed start created is removed                                                    |
+| [Idle stop](#idle-stop-and-collection)                                  | the mode that was running is removed, the other stays                                                        |
+| `worker up --fakes --fresh`                                             | the fakes are removed, development stays                                                                     |
+| `worker down`                                                           | both modes are removed                                                                                       |
+| The checkout is moved or deleted, or its `.worker/sets.json` is deleted | both modes are removed by the next `worker up` on this host of a checkout with the same resources and `name` |
 
 Kept data that no env runs on has no time limit: it stays until `--fresh`, `worker down` or the deletion of the checkout removes it, or until its mode runs again and then goes idle. What a server loses on its own is not kept: Redis keys do not survive a restart of a Redis without persistence.
 
 - A mode resumes with its id, ports and origins. When something else took a port meanwhile, the service gets another one, so its origin changes; `.worker/supervisor.log` says so, and data that holds the old origin needs `worker down` or `--fresh`.
 - `setup` runs once, when the data is created. After a change to migrations or seeds, use `worker up --fakes --fresh` for the fakes, and run the step by hand or start over with `worker down` for the development data.
-- A mode resumes only with the resource names and types it was created with. Removal uses the recorded resources, whatever the config or its variables say by then.
+- A mode resumes only with the resources it was created with: same names, types, addresses and Redis database. Otherwise `worker up` exits 1 and changes nothing: run it with the config and variables the data was created with, or start over with `worker down`. A changed password does not prevent it. Removal uses the recorded resources, whatever the config or its variables say by then.
+- Data that could not be removed, because its server did not answer, is never resumed. `worker down` and the next `worker up` of that mode try again, and exit 1 while it cannot be removed.
 - Kept data belongs to the real path of its checkout. In a copy that includes `.worker`, every command but `verify` and `init` refuses it until the copy's `.worker/sets.json` is deleted.
+- Moving a checkout makes its kept data unusable, and another checkout may collect it. To use it again, move the checkout back before any other checkout of the project runs `worker up`. To take it to the new path, export it with the tools of each server before the move, and import it into the env started there.
 
 `worker status --json` tells a caller how to put the env back after using the fakes:
 
@@ -253,7 +256,7 @@ The supervisor counts the connections open on every service port. Once none has 
 
 Every `worker up` first collects envs whose supervisor died without tearing down (`kill -9`, reboot, deleted checkout), for the configured resources and the config `name`:
 
-- An env id is collected when every owner recorded on its resources names this host and a supervisor that no longer runs. Envs of live supervisors and of other hosts stay, as does [kept data](#kept-data) that its checkout still names or whose checkout cannot be read, and so does a resource without a readable owner record, whose supervisor may still be starting.
+- An env id is collected when every owner recorded on its resources names this host and a supervisor that no longer runs. Envs of live supervisors and of other hosts stay, as does [kept data](#kept-data) that its checkout still names or whose `.worker/sets.json` cannot be read, as in the checkout of another user, and so does a resource without a readable owner record, whose supervisor may still be starting.
 - The recorded process groups are stopped first, each only while its leader still runs from inside the recorded checkout. Services of this checkout's last env are stopped the same way when its supervisor is gone.
 - Its resources are then dropped from every configured resource, under the same id pattern check as teardown, so databases and keys nobody created through worker-env are never touched.
 

@@ -10,7 +10,7 @@ import {
   resolveStep,
 } from "./config.mjs"
 import { isAlive, killGroups, runStep, sleep } from "./process.mjs"
-import { DEVELOPMENT, FAKES, keptData, readSets } from "./sets.mjs"
+import { DEVELOPMENT, FAKES, otherData, readSets } from "./sets.mjs"
 import { StackError, ensureStack } from "./stack.mjs"
 import {
   LOCK_HELD_EXIT_CODE,
@@ -110,11 +110,16 @@ async function waitForSupervisor(root, pid, exited = () => !isAlive(pid)) {
   }
 }
 
-const keptLines = (kept) =>
-  Object.entries(kept).map(
+const dataLines = ({ kept, leftover }) => [
+  ...Object.entries(kept).map(
     ([mode, id]) =>
       `The ${mode} data ${id} is kept: \`worker up${mode === FAKES ? " --fakes" : ""}\` resumes it, \`worker down\` removes it.`,
-  )
+  ),
+  ...Object.entries(leftover).map(
+    ([mode, id]) =>
+      `The ${mode} data ${id} is left over and cannot be resumed: \`worker down\` removes it.`,
+  ),
+]
 
 function report(runtime, root) {
   if (runtime?.status === "running") {
@@ -127,7 +132,7 @@ function report(runtime, root) {
   const supervisorLog = tail(join(root, ".worker", "supervisor.log"))
   if (supervisorLog)
     console.error(`\n.worker/supervisor.log:\n${supervisorLog}`)
-  for (const line of keptLines(keptData(root))) console.error(line)
+  for (const line of dataLines(otherData(root))) console.error(line)
   return 1
 }
 
@@ -247,7 +252,7 @@ export async function up(args) {
       }
     }
     if (!prepared && !(await prepare(root, config, state))) {
-      for (const line of keptLines(keptData(root))) console.error(line)
+      for (const line of dataLines(otherData(root))) console.error(line)
       return 1
     }
     prepared = true
@@ -302,8 +307,9 @@ async function stopAndKeep(root) {
     }
   }
   await stopLocalOrphans(root)
-  const kept = keptLines(keptData(root))
-  console.log([`No worker env runs in ${root}`, ...kept].join("\n"))
+  console.log(
+    [`No worker env runs in ${root}`, ...dataLines(otherData(root))].join("\n"),
+  )
   return 0
 }
 
@@ -318,12 +324,12 @@ export async function down(args) {
   for (;;) {
     const pid = liveSupervisor(root)
     if (pid) await stopEnv(root, pid)
-    const sets = readSets(root)
-    if (!sets) {
+    await stopLocalOrphans(root)
+    const modes = Object.keys(readSets(root))
+    if (!modes.length) {
       if (!pid) console.log(`No worker env runs in ${root}`)
       return 0
     }
-    await stopLocalOrphans(root)
     const { status } = spawnSync(
       process.execPath,
       [supervisorPath, root, "remove"],
@@ -332,11 +338,11 @@ export async function down(args) {
     if (status === LOCK_HELD_EXIT_CODE) continue
     if (status !== 0) {
       console.error(
-        "Some data could not be removed and stays on record; run `worker down` again to retry",
+        "Some data could not be removed and stays on record; run `worker down` again to retry. If its server is gone for good, delete its entry from .worker/sets.json.",
       )
       return 1
     }
-    console.log(`Removed the data of ${Object.keys(sets).join(" and ")}`)
+    console.log(`Removed the data of ${modes.join(" and ")}`)
     return 0
   }
 }
@@ -346,18 +352,20 @@ export async function status(args) {
   const pid = liveSupervisor(root)
   const runtime = pid ? readRuntime(root) : undefined
   const env = runtime?.pid === pid ? runtime : undefined
-  const { [env?.mode]: _, ...kept } = keptData(root)
+  // Versions without modes ran development only.
+  const mode = env && (env.mode ?? DEVELOPMENT)
+  const { kept, leftover } = otherData(root, mode)
   const stopped = Object.keys(kept).length ? "stopped" : "absent"
   if (args.includes("--json")) {
     const record = env
-      ? { ...env, idleStopInMs: idleStopInMs(env) }
+      ? { ...env, mode, idleStopInMs: idleStopInMs(env) }
       : { status: stopped, root }
-    console.log(JSON.stringify({ ...record, kept }, null, 2))
+    console.log(JSON.stringify({ ...record, kept, leftover }, null, 2))
   } else {
     console.log(
       [
         env ? describe(env, root) : `No worker env runs in ${root}`,
-        ...keptLines(kept),
+        ...dataLines({ kept, leftover }),
       ].join("\n"),
     )
   }

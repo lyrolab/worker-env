@@ -1,14 +1,21 @@
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { once } from "node:events"
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
 import { planCollection } from "../src/collect.mjs"
 import { leadsGroupIn, sleep } from "../src/process.mjs"
 import { keepsSet, writeSets } from "../src/sets.mjs"
-import { isSupervisor, stateDir } from "../src/state.mjs"
+import { isSupervisor, stateDir, writeRuntime } from "../src/state.mjs"
 
 const HOST = "this-host"
 const DEAD = 101
@@ -109,6 +116,9 @@ test("leaves kept data to its checkout, and collects it after", () => {
     writeSets(root, { development: { id, ready: true } })
     assert.deepEqual(plan(), [])
 
+    writeSets(root, { development: { id, ready: false } })
+    assert.deepEqual(plan(), [id], "recorded, and not kept")
+
     writeFileSync(join(root, ".worker", "sets.json"), "unreadable")
     assert.deepEqual(plan(), [], "what cannot be read is kept")
 
@@ -118,6 +128,29 @@ test("leaves kept data to its checkout, and collects it after", () => {
     rmSync(root, { recursive: true, force: true })
   }
   assert.deepEqual(plan(), [id], "a deleted checkout")
+})
+
+test("only the user reads the files that hold credentials", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "worker-env-mode-")))
+  const file = join(root, ".worker", "sets.json")
+  const mode = (path) => statSync(path).mode & 0o777
+  const expose = (path) => {
+    writeFileSync(path, "{}")
+    chmodSync(path, 0o644)
+  }
+  try {
+    stateDir(root)
+    expose(`${file}.tmp`)
+    writeSets(root, { development: {} })
+    writeRuntime(root, {})
+    assert.equal(mode(file), 0o600)
+    assert.equal(mode(join(root, ".worker", "runtime.json")), 0o600)
+    expose(file)
+    stateDir(root)
+    assert.equal(mode(file), 0o600, "an existing file is corrected")
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test("a supervisor belongs to its checkout only, not to one whose path it starts with", async () => {
