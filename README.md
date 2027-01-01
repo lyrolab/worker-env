@@ -25,7 +25,7 @@ The commands find `worker.config.mjs` in the current directory or its nearest pa
 - `worker up --fakes` starts the env with fakes, or switches a live one to them; `worker up` switches it back. `--fakes --fresh` empties the data of the fakes first.
 - `worker down` stops the env, removes the data of both modes and exits 0, also when none runs. It also stops services that a killed supervisor left running. It exits 1 when some data could not be removed, which then stays on record for the next `worker down`. It also exits 1 when an env started by version 2 or older may have left data, which the next `worker up` collects.
 - `worker down --keep` stops the env and keeps its data.
-- `worker down --fakes` removes the [fakes](#real-or-fake-services) only, running or kept, and exits 0, also when there are none. It never stops development or removes its data, even when a `worker up` runs at the same time. While development starts, it waits for that to end. It exits 1 when some data could not be removed, and when version 2.1 or older started the development env that runs while fakes are kept, which it then leaves as they are. It cannot be combined with `--keep`.
+- `worker down --fakes` removes the [fakes](#real-or-fake-services) only, running or kept, and exits 0, also when there are none. It never stops development or removes its data, even when a `worker up` runs at the same time. It exits 1 when some data could not be removed, when it has waited 60 seconds, which it then explains, and when version 2.1 or older started the development env that runs while fakes are kept, which it then leaves as they are. It cannot be combined with `--keep`.
 
 Each checkout runs at most one env; separate checkouts (clones or worktrees) run side by side.
 
@@ -41,6 +41,7 @@ Each checkout runs at most one env; separate checkouts (clones or worktrees) run
   - `sets.json`: the data of each mode, from its creation until all of it is removed: id, ports, resources with their URLs and keys, and whether it is [kept](#kept-data); also the checkout it belongs to. Like `runtime.json`, it holds credentials, so only its owner can read it.
   - `hand-over.json`: the supervisor last asked to stop and keep its data.
   - `remove-fakes.json`: the supervisor asked to remove the fakes while it runs development, until it has answered.
+  - `dev.lock`: the process that runs the env or removes its data. Only that process changes `sets.json`. The lock of a dead one is taken over by the next command, one at a time, which on Linux needs util-linux `flock(1)`.
   - `<service>.log`, `install.log`, `setup.log`, `supervisor.log`.
   - `dev.lock`: held by the live supervisor.
 

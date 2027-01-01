@@ -6,7 +6,7 @@
 // to, so a copied `.worker` never reaches the original's data.
 import { readFileSync, rmSync } from "node:fs"
 import { provider } from "./resources.mjs"
-import { setsFile, writeJson } from "./state.mjs"
+import { ownsLock, setsFile, writeJson } from "./state.mjs"
 
 export const DEVELOPMENT = "development"
 export const FAKES = "fakes"
@@ -37,6 +37,17 @@ export function readSets(root) {
 export function writeSets(root, sets) {
   if (Object.keys(sets).length) writeJson(setsFile(root), { root, sets })
   else rmSync(setsFile(root), { force: true })
+}
+
+// The only way to change the sets of a checkout that may be in use: by the holder
+// of its lock, from what the file says now, one mode at a time.
+export function updateSet(root, mode, set) {
+  if (!ownsLock(root))
+    throw new SetsError(
+      `Process ${process.pid} no longer holds the lock of ${root}, so it leaves the ${mode} data as recorded`,
+    )
+  const { [mode]: _, ...others } = readSets(root)
+  writeSets(root, set ? { ...others, [mode]: set } : others)
 }
 
 const idsByMode = (sets, wanted) =>
@@ -105,9 +116,8 @@ async function dropResources(id, resources) {
 export async function removeSet(root, mode) {
   const set = readSets(root)[mode]
   if (!set) return true
-  writeSets(root, { ...readSets(root), [mode]: { ...set, ready: false } })
+  updateSet(root, mode, { ...set, ready: false })
   if (!(await dropResources(set.id, providers(set.resources)))) return false
-  const { [mode]: _, ...others } = readSets(root)
-  writeSets(root, others)
+  updateSet(root, mode, undefined)
   return true
 }

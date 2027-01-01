@@ -34,7 +34,7 @@ import {
   providers,
   readSets,
   removeSet,
-  writeSets,
+  updateSet,
 } from "./sets.mjs"
 import {
   LOCK_HELD_EXIT_CODE,
@@ -55,7 +55,7 @@ const [root, mode = DEVELOPMENT, option] = process.argv.slice(2)
 const state = stateDir(root)
 
 try {
-  acquireLock(root)
+  await acquireLock(root)
 } catch (error) {
   console.error(error.message)
   process.exit(error instanceof LockHeldError ? LOCK_HELD_EXIT_CODE : 1)
@@ -103,7 +103,7 @@ const save = (patch) => {
   writeRuntime(root, runtime)
 }
 
-const saveSet = (set) => writeSets(root, { ...readSets(root), [mode]: set })
+const saveSet = (set) => updateSet(root, mode, set)
 
 const track = (child) => {
   children.add(child)
@@ -188,7 +188,11 @@ function handOver() {
 
 // The lock stays held until the removal ends, so no fakes start on that data.
 function removeFakes() {
-  if (cleanupPromise || runtime.status !== "running") return
+  if (mode !== DEVELOPMENT) {
+    withdrawFakesRemoval(root)
+    return
+  }
+  if (cleanupPromise) return
   fakesRemoval ??= removeSet(root, FAKES)
     .catch((error) =>
       console.error(`Could not remove the fakes data: ${error.message}`),

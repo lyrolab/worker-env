@@ -12,6 +12,8 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs"
+import { once } from "node:events"
+import { connect, createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { after, describe, test } from "node:test"
@@ -22,8 +24,10 @@ import { redisCommand, scanKeys } from "../src/redis.mjs"
 import { provider } from "../src/resources.mjs"
 import { readSets, writeSets } from "../src/sets.mjs"
 import {
+  fakesRemovalRequest,
   handOverRequest,
   liveSupervisor,
+  requestFakesRemoval,
   requestHandOver,
   writeRuntime,
 } from "../src/state.mjs"
@@ -230,7 +234,11 @@ describe("worker up with paid services", { concurrency: true }, () => {
     const dir = checkout()
     await ok(worker(dir, ["up"], MODES))
     await ok(worker(dir, ["down", "--keep"], MODES))
-    const files = stateFiles(dir).flatMap((file) => [file, `${file}.tmp`])
+    const files = stateFiles(dir).flatMap((file) => [
+      file,
+      `${file}.tmp`,
+      `${file}.999999999.tmp`,
+    ])
     for (const file of files) {
       if (!existsSync(file)) writeFileSync(file, "{}")
       chmodSync(file, 0o644)
@@ -252,6 +260,15 @@ describe("worker up with paid services", { concurrency: true }, () => {
       assert.equal((await worker(dir, args, MODES)).code, 1)
       assertClosed(files)
     })
+
+  test("the next supervisor clears what dead processes left half written", async () => {
+    const { dir, files } = await leftOpen()
+    await ok(worker(dir, ["up"], MODES))
+    assert.deepEqual(
+      files.filter(existsSync),
+      stateFiles(dir).filter(existsSync),
+    )
+  })
 
   test("down --keep closes what an older supervisor writes as it stops", async () => {
     const dir = checkout()
@@ -546,6 +563,104 @@ describe("down --fakes", { concurrency: true }, () => {
     }
   })
 
+  test("removes kept fakes while development is still in its setup", async () => {
+    const dir = checkout()
+    await ok(worker(dir, ["up", "--fakes"], MODES))
+    await ok(worker(dir, ["down", "--keep"], MODES))
+    writeFileSync(join(dir, "setup.mjs"), "setInterval(() => {}, 1000)")
+    const up = worker(dir, ["up"], MODES)
+    await waitFor(() => readSets(dir).development)
+    const pid = liveSupervisor(dir)
+    await ok(worker(dir, DOWN, MODES))
+    assert.equal(liveSupervisor(dir), pid)
+    assert.equal(runtime(dir).status, "starting")
+    assert.deepEqual(Object.keys(readSets(dir)), ["development"])
+    await ok(worker(dir, ["down"], MODES))
+    await up
+  })
+
+  test("running fakes ignore a request to remove the fakes", async () => {
+    const { dir } = await bothKept()
+    const { pid } = runtime(dir)
+    const sets = readSets(dir)
+    requestFakesRemoval(dir, pid)
+    process.kill(pid, "SIGUSR2")
+    await waitFor(() => fakesRemovalRequest(dir) === undefined)
+    assert.equal(liveSupervisor(dir), pid)
+    assert.deepEqual(readSets(dir), sets)
+  })
+
+  // A process that passes for the supervisor of `dir`, and heeds no signal.
+  function pretendSupervisor(dir, mode) {
+    mkdirSync(join(dir, mode), { recursive: true })
+    const script = join(dir, mode, "supervisor.mjs")
+    writeFileSync(
+      script,
+      `process.on("SIGTERM", () => {})
+setTimeout(() => process.exit(), 90_000)`,
+    )
+    const child = spawn(process.execPath, [script, dir, mode], {
+      detached: true,
+      stdio: "ignore",
+    })
+    return child.pid
+  }
+  const pretendService = (dir) =>
+    spawn(process.execPath, ["-e", "setTimeout(() => {}, 90_000)"], {
+      cwd: dir,
+      detached: true,
+      stdio: "ignore",
+    }).pid
+  function holdLock(dir, pid) {
+    mkdirSync(join(dir, ".worker", "dev.lock"), { recursive: true })
+    const owner = join(dir, ".worker", "dev.lock", "owner")
+    writeFileSync(owner, JSON.stringify({ pid }))
+  }
+
+  test("killing stuck fakes spares the services of an env that started meanwhile", async () => {
+    const dir = checkout()
+    const stuck = pretendSupervisor(dir, "fakes")
+    const next = pretendSupervisor(dir, "development")
+    const [old, started] = [pretendService(dir), pretendService(dir)]
+    const record = (pid, mode, service) =>
+      writeRuntime(dir, {
+        pid,
+        root: dir,
+        mode,
+        status: "running",
+        services: { api: { pid: service } },
+      })
+    try {
+      holdLock(dir, stuck)
+      await waitFor(() => liveSupervisor(dir) === stuck)
+      record(stuck, "fakes", old)
+      const down = worker(dir, DOWN, MODES)
+      await sleep(3000)
+      record(next, "development", started)
+      await ok(down)
+      assert.deepEqual([stuck, old].filter(isAlive), [])
+      assert.deepEqual([next, started].filter(isAlive), [next, started])
+    } finally {
+      for (const pid of [stuck, next, old, started].filter(isAlive))
+        process.kill(pid, "SIGKILL")
+    }
+  })
+
+  test("gives up on a supervisor that reports nothing, and says so", async () => {
+    const dir = checkout()
+    const pid = pretendSupervisor(dir, "development")
+    try {
+      holdLock(dir, pid)
+      await waitFor(() => liveSupervisor(dir) === pid)
+      const { code, stderr } = await worker(dir, DOWN, MODES)
+      assert.equal(code, 1)
+      assert.match(stderr, /waiting for supervisor \d+ to report/)
+      assert.ok(isAlive(pid))
+    } finally {
+      process.kill(pid, "SIGKILL")
+    }
+  })
+
   test("is refused with --keep", async () => {
     const { dir } = await bothKept()
     const { pid } = runtime(dir)
@@ -614,7 +729,7 @@ describe("switching requests", { concurrency: true }, () => {
     const dir = checkout()
     await ok(worker(dir, ["up"], MODES))
     const { pid } = runtime(dir)
-    const blocker = join(dir, ".worker", "sets.json.tmp")
+    const blocker = join(dir, ".worker", `sets.json.${pid}.tmp`)
     mkdirSync(blocker)
     for (const args of [
       ["up", "--fakes"],
@@ -869,6 +984,84 @@ describe(
       await ok(worker(dir, ["down"], env))
       reopened.close()
     })
+
+    for (const args of [["down"], ["down", "--keep"]])
+      for (const outcome of ["ends", "fails"])
+        test(`${args.join(" ")} waits for a removal of the fakes that ${outcome}`, async () => {
+          const slow = await slowPostgres()
+          const env = {
+            ...DATA,
+            FIXTURE_NAME: "modes-slow",
+            FIXTURE_POSTGRES_URL: slow.url,
+          }
+          const { dir, id } = await developed(env)
+          await ok(worker(dir, ["up", "--fakes"], env))
+          const fakes = runtime(dir).id
+          await ok(worker(dir, ["up"], env))
+          const { pid } = runtime(dir)
+          slow.hold()
+          const removal = worker(dir, ["down", "--fakes"], env)
+          await waitFor(() => readSets(dir).fakes?.ready === false)
+          const down = worker(dir, args, env)
+          await waitFor(() => runtime(dir).status === "stopping")
+          await sleep(500)
+          assert.ok(isAlive(pid), "the removal is not cut short")
+          if (outcome === "fails") slow.refuse()
+          else slow.resume()
+          await waitFor(() => !isAlive(pid))
+          const results = await Promise.all([removal, down])
+          if (outcome === "fails") {
+            assert.equal(results[0].code, 1)
+            assert.equal(readSets(dir).fakes.id, fakes)
+            slow.resume()
+            await ok(worker(dir, args, env))
+            await ok(worker(dir, ["down", "--fakes"], env))
+          } else for (const result of results) await ok(result)
+          assert.equal(await exists(fakes), false)
+          const kept = args.includes("--keep")
+          assert.equal(await exists(id), kept)
+          assert.deepEqual(
+            Object.keys(readSets(dir)),
+            kept ? ["development"] : [],
+          )
+          if (kept) assert.deepEqual(await read(id), WRITTEN)
+          await ok(worker(dir, ["down"], env))
+          slow.close()
+        })
+
+    // Postgres behind a relay that can leave new clients without an answer, or
+    // turn them away.
+    async function slowPostgres() {
+      const { port } = new URL(POSTGRES)
+      let state = "open"
+      let waiting = []
+      const relay = (client) => {
+        const upstream = connect(Number(port), "127.0.0.1")
+        client.pipe(upstream).pipe(client)
+        client.on("error", () => upstream.destroy())
+        upstream.on("error", () => client.destroy())
+      }
+      const settle = (next, each) => {
+        state = next
+        for (const client of waiting.splice(0)) each(client)
+      }
+      const server = createServer((client) => {
+        client.on("error", () => {})
+        if (state === "open") relay(client)
+        else if (state === "refusing") client.destroy()
+        else waiting.push(client)
+      })
+      await once(server.listen(0, "127.0.0.1"), "listening")
+      const url = new URL(POSTGRES)
+      url.port = server.address().port
+      return {
+        url: url.href,
+        hold: () => (state = "holding"),
+        refuse: () => settle("refusing", (client) => client.destroy()),
+        resume: () => settle("open", relay),
+        close: () => server.close(),
+      }
+    }
 
     // Postgres behind a port the test can close, then open again.
     async function closablePostgres() {

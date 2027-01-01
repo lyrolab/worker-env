@@ -287,22 +287,27 @@ export async function up(args) {
   }
 }
 
+// Whoever is signalled may have just stopped by itself.
+function signal(pid, name) {
+  if (isAlive(pid)) process.kill(pid, name)
+}
+
 async function stopEnv(root, pid) {
-  const { id } = readRuntime(root) ?? {}
-  process.kill(pid, "SIGTERM")
+  const ofPid = (runtime) => (runtime?.pid === pid ? runtime : undefined)
+  const before = ofPid(readRuntime(root))
+  signal(pid, "SIGTERM")
   const deadline = Date.now() + 30_000
   while (isAlive(pid) && Date.now() < deadline) await sleep(100)
   if (isAlive(pid)) {
     process.kill(pid, "SIGKILL")
-    const runtime = readRuntime(root)
-    await killGroups(
-      Object.values(runtime?.services ?? {}).map((service) => service.pid),
-    )
+    // By now another env may have replaced the record.
+    const { services } = ofPid(readRuntime(root)) ?? before ?? {}
+    await killGroups(Object.values(services ?? {}).map(({ pid }) => pid))
     console.error(
       `Supervisor ${pid} did not stop in time; killed it and its services`,
     )
   }
-  console.log(`Worker env ${id} stopped`)
+  console.log(`Worker env ${before?.id} stopped`)
 }
 
 async function stopAndKeep(root) {
@@ -326,10 +331,11 @@ async function stopAndKeep(root) {
   return 0
 }
 
-const removeData = (root, ...only) =>
+const removeData = (root, { only = [], timeout } = {}) =>
   spawnSync(process.execPath, [supervisorPath, root, "remove", ...only], {
     cwd: root,
     stdio: "inherit",
+    timeout,
   }).status
 
 const removalFailed = (command) =>
@@ -337,37 +343,33 @@ const removalFailed = (command) =>
 const CANNOT_REMOVE_FAKES =
   "An older version of worker-env started the development env that runs, and cannot remove the fakes meanwhile. Nothing was changed. Stop that env first, with `worker down --keep` to keep its data."
 
-// Asks the supervisor of development to remove the fakes, and waits until it did,
-// could not, or stopped.
-async function askToRemoveFakes(root, pid) {
-  if (liveSupervisor(root) !== pid) return
-  requestFakesRemoval(root, pid)
-  process.kill(pid, "SIGUSR2")
-  const deadline = Date.now() + 60_000
-  while (isAlive(pid) && fakesRemovalRequest(root) === pid) {
-    if (Date.now() > deadline)
-      throw new Error(`Supervisor ${pid} did not remove the fakes in time`)
-    await sleep(100)
-  }
-}
-
 // Whoever holds the lock removes the fakes: their own supervisor as it stops, the
 // one of development while it runs, or else a process started for it. So what
 // runs is never judged at one moment and removed at another. A supervisor has one
 // mode for life, hence stopping the one of the fakes never stops development.
 async function removeFakes(root) {
+  const deadline = Date.now() + 60_000
   let found = false
-  for (;;) {
+  let asked
+  let awaited
+  const wait = async (what) => {
+    awaited = what
+    await sleep(100)
+  }
+  while (Date.now() < deadline) {
     protectState(root)
+    // Read before the sets, which then show what an answer did.
+    const request = fakesRemovalRequest(root)
     const fakes = readSets(root)[FAKES]
     const pid = liveSupervisor(root)
     const runtime = pid && readRuntime(root)
     if (pid && runtime?.pid !== pid) {
-      await sleep(100)
+      await wait(`supervisor ${pid} to report in .worker/runtime.json`)
       continue
     }
     if (runtime?.mode === FAKES) {
       found = true
+      awaited = `supervisor ${pid} to stop the fakes`
       await stopEnv(root, pid)
       continue
     }
@@ -380,26 +382,40 @@ async function removeFakes(root) {
       return 0
     }
     found = true
-    if (pid) {
-      if (!runtime.removesFakes) {
-        console.error(CANNOT_REMOVE_FAKES)
-        return 1
-      }
-      if (!(await existingEnv(root))) continue
-      await askToRemoveFakes(root, pid)
-      if (!isAlive(pid) || readSets(root)[FAKES]?.id !== fakes.id) continue
-      console.error("Its supervisor says why in .worker/supervisor.log")
-    } else {
-      const status = removeData(root, FAKES)
-      if (status === 0) continue
-      if (status === LOCK_HELD_EXIT_CODE) {
-        await sleep(200)
-        continue
-      }
+    if (pid && !runtime.removesFakes) {
+      console.error(CANNOT_REMOVE_FAKES)
+      return 1
     }
-    console.error(removalFailed("worker down --fakes"))
-    return 1
+    if (pid && asked !== pid) {
+      asked = pid
+      requestFakesRemoval(root, pid)
+      signal(pid, "SIGUSR2")
+    } else if (pid && request !== pid) {
+      console.error(
+        `Supervisor ${pid} could not remove the fakes; see .worker/supervisor.log`,
+      )
+      console.error(removalFailed("worker down --fakes"))
+      return 1
+    }
+    if (pid) {
+      await wait(`supervisor ${pid} to remove the data ${fakes.id}`)
+      continue
+    }
+    const timeout = Math.max(1, deadline - Date.now())
+    const status = removeData(root, { only: [FAKES], timeout })
+    if (status === LOCK_HELD_EXIT_CODE)
+      await wait("the lock .worker/dev.lock, which another process holds")
+    else if (status === null)
+      awaited = `the removal of the data ${fakes.id}, now stopped`
+    else if (status !== 0) {
+      console.error(removalFailed("worker down --fakes"))
+      return 1
+    }
   }
+  console.error(
+    `Gave up after 60 s of waiting for ${awaited}. Run \`worker down --fakes\` again to retry.`,
+  )
+  return 1
 }
 
 // Versions without sets recorded neither the resources to drop nor a failed drop,
