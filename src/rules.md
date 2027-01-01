@@ -11,7 +11,7 @@ You run your env end to end. Nobody else watches it, so when something in it bre
 - `pnpm worker up --fakes` makes every paid service fake, on a database and cache of its own. Use it for automated journeys; add `--fresh` to empty that data first, for example after a new migration. `pnpm worker up` switches back to your development data, which stays as you left it.
 - Open the printed `(browser)` origin in any browser. Every env has its own origin, so cookies and storage never mix.
 - Logs are in `.worker/`: `<service>.log`, `install.log`, `setup.log`, `supervisor.log`, and `runtime.json` for the ports and status.
-- To restart your env, run `pnpm worker down`, then `pnpm worker up`: `down` removes all its data, development and fakes alike. `pnpm worker down --keep` stops it without removing any, and the next `up` resumes it. Envs also stop on their own when idle, which removes the data of the mode that was running.
+- To restart your env, run `pnpm worker down`, then `pnpm worker up`: `down` removes all its data, development and fakes alike. `pnpm worker down --keep` stops it without removing any, and the next `up` resumes it. `pnpm worker down --fakes` removes the fakes only, and leaves development as it is, running or not. Envs also stop on their own when idle, which removes the data of the mode that was running.
 
 ## Shared containers
 

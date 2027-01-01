@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { down, status, up } from "../src/commands.mjs"
+import { WaitError, down, status, up } from "../src/commands.mjs"
 import { ConfigError } from "../src/config.mjs"
 import { init } from "../src/init.mjs"
 import { SetsError } from "../src/sets.mjs"
@@ -33,7 +33,7 @@ try {
   process.exitCode = await command(args)
 } catch (error) {
   console.error(
-    error instanceof ConfigError || error instanceof SetsError
+    [ConfigError, SetsError, WaitError].some((type) => error instanceof type)
       ? error.message
       : error.stack,
   )

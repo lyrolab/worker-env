@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process"
+import { spawn } from "node:child_process"
 import { closeSync, openSync, readFileSync, realpathSync } from "node:fs"
 import { join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -106,7 +106,7 @@ function tail(file, lines = 20) {
 }
 
 // Resolves once the supervisor `pid` reports a settled status or dies.
-async function waitForSupervisor(root, pid, exited = () => !isAlive(pid)) {
+async function waitForSupervisor(root, pid, exited) {
   for (;;) {
     const runtime = readRuntime(root)
     const own = runtime?.pid === pid ? runtime : undefined
@@ -119,14 +119,17 @@ async function waitForSupervisor(root, pid, exited = () => !isAlive(pid)) {
   }
 }
 
+// `worker down` without an option removes the development data, and the fakes.
+const option = (mode) => (mode === FAKES ? " --fakes" : "")
+
 const dataLines = ({ kept, leftover }) => [
   ...Object.entries(kept).map(
     ([mode, id]) =>
-      `The ${mode} data ${id} is kept: \`worker up${mode === FAKES ? " --fakes" : ""}\` resumes it, \`worker down\` removes it.`,
+      `The ${mode} data ${id} is kept: \`worker up${option(mode)}\` resumes it, \`worker down${option(mode)}\` removes it.`,
   ),
   ...Object.entries(leftover).map(
     ([mode, id]) =>
-      `The ${mode} data ${id} is left over and cannot be resumed: \`worker down\` removes it.`,
+      `The ${mode} data ${id} is left over and cannot be resumed: \`worker down${option(mode)}\` removes it.`,
   ),
 ]
 
@@ -145,15 +148,48 @@ function report(runtime, root) {
   return 1
 }
 
-async function existingEnv(root) {
-  const pid = liveSupervisor(root)
-  if (!pid) return undefined
-  const runtime = await waitForSupervisor(root, pid)
-  if (runtime?.status !== "running") {
-    while (isAlive(pid)) await sleep(200)
-    return undefined
+export class WaitError extends Error {}
+
+const WAIT_LIMIT_S = 60
+
+// The pause of every loop that waits for another process: it gives up once they
+// have lasted too long together.
+function patience(command) {
+  let deadline
+  return async (awaited) => {
+    deadline ??= Date.now() + WAIT_LIMIT_S * 1000
+    if (Date.now() > deadline)
+      throw new WaitError(
+        `Gave up after ${WAIT_LIMIT_S} s of waiting for ${awaited}. Run \`${command}\` again to retry.`,
+      )
+    await sleep(100)
   }
-  return runtime
+}
+
+const unreported = (pid) =>
+  `process ${pid}, which holds .worker/dev.lock and removes data or has just started`
+
+// The record of the env that holds the lock. A holder without one removes data or
+// has just started, so it is waited for and never signalled.
+async function reportedEnv(root, wait) {
+  for (;;) {
+    const pid = liveSupervisor(root)
+    if (!pid) return undefined
+    const runtime = readRuntime(root)
+    if (runtime?.pid === pid) return runtime
+    await wait(unreported(pid))
+  }
+}
+
+async function existingEnv(root) {
+  const wait = patience("worker up")
+  for (;;) {
+    const runtime = await reportedEnv(root, wait)
+    if (!runtime || runtime.status === "running") return runtime
+    // A start has limits of its own.
+    if (runtime.status === "starting") await sleep(200)
+    else await wait(`supervisor ${runtime.pid} to stop`)
+  }
 }
 
 async function install(root, config, state) {
@@ -292,33 +328,43 @@ function signal(pid, name) {
   if (isAlive(pid)) process.kill(pid, name)
 }
 
-async function stopEnv(root, pid) {
-  const ofPid = (runtime) => (runtime?.pid === pid ? runtime : undefined)
-  const before = ofPid(readRuntime(root))
+// A supervisor that is stopping ends by itself, and removes data as it does, so
+// only one that does not react is killed.
+async function stopEnv(root, before, wait) {
+  const { pid } = before
+  const record = () => {
+    const runtime = readRuntime(root)
+    return runtime?.pid === pid ? runtime : before
+  }
   signal(pid, "SIGTERM")
   const deadline = Date.now() + 30_000
-  while (isAlive(pid) && Date.now() < deadline) await sleep(100)
-  if (isAlive(pid)) {
-    process.kill(pid, "SIGKILL")
-    // By now another env may have replaced the record.
-    const { services } = ofPid(readRuntime(root)) ?? before ?? {}
-    await killGroups(Object.values(services ?? {}).map(({ pid }) => pid))
-    console.error(
-      `Supervisor ${pid} did not stop in time; killed it and its services`,
-    )
+  while (isAlive(pid)) {
+    if (record().status === "stopping")
+      await wait(`supervisor ${pid} to stop and remove data`)
+    else if (Date.now() < deadline) await sleep(100)
+    else {
+      signal(pid, "SIGKILL")
+      // By now another env may have replaced the record.
+      await killGroups(
+        Object.values(record().services ?? {}).map(({ pid }) => pid),
+      )
+      console.error(
+        `Supervisor ${pid} did not stop in time; killed it and its services`,
+      )
+      break
+    }
   }
-  console.log(`Worker env ${before?.id} stopped`)
+  console.log(`Worker env ${record().id ?? `of supervisor ${pid}`} stopped`)
 }
 
 async function stopAndKeep(root) {
-  const pid = liveSupervisor(root)
-  if (pid) {
-    const runtime = readRuntime(root)
-    if (runtime?.pid === pid && !runtime.mode) {
+  const runtime = await reportedEnv(root, patience("worker down --keep"))
+  if (runtime) {
+    if (!runtime.mode) {
       console.error(OLDER_SUPERVISOR)
       return 1
     }
-    if (!(await handOver(root, pid))) {
+    if (!(await handOver(root, runtime.pid))) {
       console.error(KEEP_REFUSED)
       return 1
     }
@@ -331,15 +377,32 @@ async function stopAndKeep(root) {
   return 0
 }
 
-const removeData = (root, { only = [], timeout } = {}) =>
-  spawnSync(process.execPath, [supervisorPath, root, "remove", ...only], {
-    cwd: root,
-    stdio: "inherit",
-    timeout,
-  }).status
+// Resolves to the exit code of the removal, which goes on by itself when this
+// command gives up or is killed.
+async function removeData(root, modes, wait, only = []) {
+  const child = spawn(
+    process.execPath,
+    [supervisorPath, root, "remove", ...only],
+    { cwd: root, detached: true, stdio: ["ignore", "pipe", "pipe"] },
+  )
+  child.stdout.pipe(process.stdout)
+  child.stderr.pipe(process.stderr)
+  let exitCode
+  child.once("close", (code) => (exitCode = code ?? 1))
+  try {
+    while (exitCode === undefined)
+      await wait(`the removal of the data of ${modes}, which goes on`)
+  } finally {
+    child.stdout.destroy()
+    child.stderr.destroy()
+    child.unref()
+  }
+  return exitCode
+}
 
 const removalFailed = (command) =>
   `Some data could not be removed and stays on record; run \`${command}\` again to retry. If its server is gone for good, delete its entry from .worker/sets.json.`
+const LOCK = "the lock .worker/dev.lock, which another process holds"
 const CANNOT_REMOVE_FAKES =
   "An older version of worker-env started the development env that runs, and cannot remove the fakes meanwhile. Nothing was changed. Stop that env first, with `worker down --keep` to keep its data."
 
@@ -348,15 +411,10 @@ const CANNOT_REMOVE_FAKES =
 // runs is never judged at one moment and removed at another. A supervisor has one
 // mode for life, hence stopping the one of the fakes never stops development.
 async function removeFakes(root) {
-  const deadline = Date.now() + 60_000
+  const wait = patience("worker down --fakes")
   let found = false
   let asked
-  let awaited
-  const wait = async (what) => {
-    awaited = what
-    await sleep(100)
-  }
-  while (Date.now() < deadline) {
+  for (;;) {
     protectState(root)
     // Read before the sets, which then show what an answer did.
     const request = fakesRemovalRequest(root)
@@ -364,13 +422,12 @@ async function removeFakes(root) {
     const pid = liveSupervisor(root)
     const runtime = pid && readRuntime(root)
     if (pid && runtime?.pid !== pid) {
-      await wait(`supervisor ${pid} to report in .worker/runtime.json`)
+      await wait(unreported(pid))
       continue
     }
     if (runtime?.mode === FAKES) {
       found = true
-      awaited = `supervisor ${pid} to stop the fakes`
-      await stopEnv(root, pid)
+      await stopEnv(root, runtime, wait)
       continue
     }
     if (!fakes) {
@@ -401,21 +458,13 @@ async function removeFakes(root) {
       await wait(`supervisor ${pid} to remove the data ${fakes.id}`)
       continue
     }
-    const timeout = Math.max(1, deadline - Date.now())
-    const status = removeData(root, { only: [FAKES], timeout })
-    if (status === LOCK_HELD_EXIT_CODE)
-      await wait("the lock .worker/dev.lock, which another process holds")
-    else if (status === null)
-      awaited = `the removal of the data ${fakes.id}, now stopped`
+    const status = await removeData(root, FAKES, wait, [FAKES])
+    if (status === LOCK_HELD_EXIT_CODE) await wait(LOCK)
     else if (status !== 0) {
       console.error(removalFailed("worker down --fakes"))
       return 1
     }
   }
-  console.error(
-    `Gave up after 60 s of waiting for ${awaited}. Run \`worker down --fakes\` again to retry.`,
-  )
-  return 1
 }
 
 // Versions without sets recorded neither the resources to drop nor a failed drop,
@@ -451,9 +500,10 @@ export async function down(args) {
   protectState(root)
   if (keep) return stopAndKeep(root)
   if (fakes) return removeFakes(root)
+  const wait = patience("worker down")
   for (;;) {
-    const pid = liveSupervisor(root)
-    if (pid) await stopEnv(root, pid)
+    const runtime = await reportedEnv(root, wait)
+    if (runtime) await stopEnv(root, runtime, wait)
     protectState(root)
     await stopLocalOrphans(root)
     const modes = Object.keys(readSets(root))
@@ -465,11 +515,14 @@ export async function down(args) {
         )
         return 1
       }
-      if (!pid) console.log(`No worker env runs in ${root}`)
+      if (!runtime) console.log(`No worker env runs in ${root}`)
       return 0
     }
-    const status = removeData(root)
-    if (status === LOCK_HELD_EXIT_CODE) continue
+    const status = await removeData(root, modes.join(" and "), wait)
+    if (status === LOCK_HELD_EXIT_CODE) {
+      await wait(LOCK)
+      continue
+    }
     if (status !== 0) {
       console.error(removalFailed("worker down"))
       return 1

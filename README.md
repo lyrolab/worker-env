@@ -25,6 +25,7 @@ The commands find `worker.config.mjs` in the current directory or its nearest pa
 - `worker up --fakes` starts the env with fakes, or switches a live one to them; `worker up` switches it back. `--fakes --fresh` empties the data of the fakes first.
 - `worker down` stops the env, removes the data of both modes and exits 0, also when none runs. It also stops services that a killed supervisor left running. It exits 1 when some data could not be removed, which then stays on record for the next `worker down`. It also exits 1 when an env started by version 2 or older may have left data, which the next `worker up` collects.
 - `worker down --keep` stops the env and keeps its data.
+- No command cuts a removal of data short. One that finds data being removed waits for it, 60 seconds at most, then exits 1 and says what it waited for. The removal goes on, and the same command run again completes the rest.
 - `worker down --fakes` removes the [fakes](#real-or-fake-services) only, running or kept, and exits 0, also when there are none. It never stops development or removes its data, even when a `worker up` runs at the same time. It exits 1 when some data could not be removed, when it has waited 60 seconds, which it then explains, and when version 2.1 or older started the development env that runs while fakes are kept, which it then leaves as they are. It cannot be combined with `--keep`.
 
 Each checkout runs at most one env; separate checkouts (clones or worktrees) run side by side.
@@ -43,7 +44,6 @@ Each checkout runs at most one env; separate checkouts (clones or worktrees) run
   - `remove-fakes.json`: the supervisor asked to remove the fakes while it runs development, until it has answered.
   - `dev.lock`: the process that runs the env or removes its data. Only that process changes `sets.json`. The lock of a dead one is taken over by the next command, one at a time, which on Linux needs util-linux `flock(1)`.
   - `<service>.log`, `install.log`, `setup.log`, `supervisor.log`.
-  - `dev.lock`: held by the live supervisor.
 
 ## Configuration
 
@@ -150,12 +150,12 @@ Each resource is a database or prefix of the env on a server every env of the ho
 
 The owner of each resource is recorded as `{ host, supervisor, root, groups }`: host name, supervisor pid, checkout root and service process groups.
 
-| `type`      | Keys                                     | Created on the shared server                                                                             | Owner record                    | Values            |
-| ----------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------- | ----------------- |
-| `postgres`  | `url` (required)                         | Database `<id>`; dropped `WITH (FORCE)`. Postgres 13 or later; the URL's user needs `CREATEDB`.          | Database comment                | `database`, `url` |
-| `mongo`     | `container` (required), `url` (required) | Database `<id>` through `docker exec <container> mongosh`, which must connect without credentials.       | `_worker_owner` collection      | `database`, `url` |
-| `redis`     | `url` (required)                         | Key prefix `<id>`; teardown deletes every key matching `<id>*`.                                          | Key `<id>:_worker_owner`        | `prefix`, `url`   |
-| `typesense` | `url` (required), `apiKey` (required)    | Collection prefix `<id>_`; teardown deletes collections and aliases named `<id>_*` through the HTTP API. | Collection `<id>__worker_owner` | `prefix`          |
+| `type`      | Keys                                     | Created on the shared server                                                                                                              | Owner record                    | Values            |
+| ----------- | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- | ----------------- |
+| `postgres`  | `url` (required)                         | Database `<id>`; dropped `WITH (FORCE)`. Postgres 13 or later; the URL's user needs `CREATEDB`.                                           | Database comment                | `database`, `url` |
+| `mongo`     | `container` (required), `url` (required) | Database `<id>` through `docker exec <container> timeout … mongosh`, which must connect without credentials and has 30 seconds to finish. | `_worker_owner` collection      | `database`, `url` |
+| `redis`     | `url` (required)                         | Key prefix `<id>`; teardown deletes every key matching `<id>*`.                                                                           | Key `<id>:_worker_owner`        | `prefix`, `url`   |
+| `typesense` | `url` (required), `apiKey` (required)    | Collection prefix `<id>_`; teardown deletes collections and aliases named `<id>_*` through the HTTP API.                                  | Collection `<id>__worker_owner` | `prefix`          |
 
 - `url` of `postgres` and `mongo` is the server URL as services reach it; `${<resource>.url}` is that URL with the env's database as its path, keeping credentials and query. worker-env itself connects to the URL's database, or `postgres` when it has none.
 - `url` of `redis` is `redis://[[user]:password@]host:port[/db]`; `${<resource>.url}` is that same URL.
