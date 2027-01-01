@@ -240,6 +240,7 @@ describe(
     })
 
     for (const [what, failure] of [
+      ["a failed install", { FIXTURE_FAIL_INSTALL: "1" }],
       ["a failed setup", { FIXTURE_FAIL_SETUP: "1" }],
       ["a service that does not start", { FIXTURE_FAIL: "start" }],
     ])
@@ -255,7 +256,7 @@ describe(
         await assertResumed(dir, id)
         await ok(worker(dir, ["up", "--fakes"], DATA))
         assert.notEqual(runtime(dir).id, broken, "a half set up set is redone")
-        assert.equal(await exists(broken), false)
+        if (broken !== id) assert.equal(await exists(broken), false)
       })
 
     test("development data survives a failed switch back", async () => {
@@ -350,6 +351,20 @@ describe(
       await waitFor(() => !isAlive(fakes.pid))
       assert.ok(await exists(id))
       await ok(worker(dir, ["down"], DATA))
+      assert.equal(await exists(id), false)
+      assert.equal(await exists(fakes.id), false)
+    })
+
+    test("down stops the services of a killed supervisor before it removes data", async () => {
+      const { dir, id } = await developed()
+      await ok(worker(dir, ["up", "--fakes"], DATA))
+      const fakes = runtime(dir)
+      const orphans = servicePids(dir)
+      process.kill(fakes.pid, "SIGKILL")
+      await waitFor(() => !isAlive(fakes.pid))
+      assert.ok(orphans.every(isAlive))
+      await ok(worker(dir, ["down"], DATA))
+      assert.ok(orphans.every((pid) => !isAlive(pid)))
       assert.equal(await exists(id), false)
       assert.equal(await exists(fakes.id), false)
     })

@@ -2,7 +2,7 @@ import { spawn, spawnSync } from "node:child_process"
 import { closeSync, openSync, readFileSync, realpathSync } from "node:fs"
 import { join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
-import { collectDeadEnvs } from "./collect.mjs"
+import { collectDeadEnvs, stopLocalOrphans } from "./collect.mjs"
 import { findRoot, loadConfig, resolveStep } from "./config.mjs"
 import { isAlive, killGroups, runStep, sleep } from "./process.mjs"
 import { DEVELOPMENT, FAKES, readSets } from "./sets.mjs"
@@ -103,6 +103,13 @@ async function waitForSupervisor(root, pid, exited = () => !isAlive(pid)) {
   }
 }
 
+function reportKeptData(root) {
+  if (readSets(root)?.[DEVELOPMENT]?.ready)
+    console.error(
+      "\nThe development data is kept: `worker up` resumes it, `worker down` removes it.",
+    )
+}
+
 function report(runtime, root) {
   if (runtime?.status === "running") {
     console.log(describe(runtime, root))
@@ -114,10 +121,7 @@ function report(runtime, root) {
   const supervisorLog = tail(join(root, ".worker", "supervisor.log"))
   if (supervisorLog)
     console.error(`\n.worker/supervisor.log:\n${supervisorLog}`)
-  if (readSets(root)?.[DEVELOPMENT]?.ready)
-    console.error(
-      "\nThe development data is kept: `worker up` resumes it, `worker down` removes it.",
-    )
+  reportKeptData(root)
   return 1
 }
 
@@ -229,7 +233,10 @@ export async function up(args) {
       return 0
     }
     if (running && !(await handOver(root, running))) return 1
-    if (!prepared && !(await prepare(root, config, state))) return 1
+    if (!prepared && !(await prepare(root, config, state))) {
+      reportKeptData(root)
+      return 1
+    }
     prepared = true
 
     console.log(
@@ -278,6 +285,7 @@ export async function down() {
       if (!pid) console.log(`No worker env runs in ${root}`)
       return 0
     }
+    await stopLocalOrphans(root)
     const { status } = spawnSync(
       process.execPath,
       [supervisorPath, root, "remove"],

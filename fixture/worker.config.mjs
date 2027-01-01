@@ -1,6 +1,7 @@
 const node = process.execPath
 const {
   FIXTURE_FAIL,
+  FIXTURE_FAIL_INSTALL,
   FIXTURE_FAIL_SETUP,
   FIXTURE_MODES,
   FIXTURE_NAME,
@@ -11,7 +12,7 @@ const {
 
 export default {
   name: FIXTURE_NAME ?? "my-app",
-  install: ["echo installed >> install.txt"],
+  install: [FIXTURE_FAIL_INSTALL ? "false" : "echo installed >> install.txt"],
   setup: [
     {
       command: node,

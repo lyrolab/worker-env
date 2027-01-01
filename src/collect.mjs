@@ -67,6 +67,16 @@ function localOrphans(root) {
   }))
 }
 
+async function stopOrphans(orphans, log) {
+  const groups = orphans.filter(({ pgid, root }) => leadsGroupIn(pgid, root))
+  for (const { pgid, root } of groups)
+    log(`Stopping orphaned process group ${pgid} of ${root}`)
+  await killGroups(groups.map(({ pgid }) => pgid))
+}
+
+export const stopLocalOrphans = (root, log = console.log) =>
+  stopOrphans(localOrphans(root), log)
+
 export async function collectDeadEnvs(root, config, log = console.log) {
   const resources = []
   const records = []
@@ -91,13 +101,10 @@ export async function collectDeadEnvs(root, config, log = console.log) {
     isKept: keepsSet,
   })
 
-  const groups = [
-    ...localOrphans(root),
-    ...plan.flatMap((env) => env.groups),
-  ].filter(({ pgid, root: groupRoot }) => leadsGroupIn(pgid, groupRoot))
-  for (const { pgid, root: groupRoot } of groups)
-    log(`Stopping orphaned process group ${pgid} of ${groupRoot}`)
-  await killGroups(groups.map(({ pgid }) => pgid))
+  await stopOrphans(
+    [...localOrphans(root), ...plan.flatMap((env) => env.groups)],
+    log,
+  )
 
   for (const env of plan) {
     log(`Collecting worker env ${env.id} (dead supervisor ${env.pid})`)
