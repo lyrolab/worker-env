@@ -37,7 +37,7 @@ Each checkout runs at most one env; separate checkouts (clones or worktrees) run
 - The supervisor creates the configured [resources](#resources) on shared containers, then runs the `setup` steps, then starts the services. Teardown stops the services, then drops the resources.
 - Every service gets an OS-assigned port on `127.0.0.1` and runs in a process group of its own. Any service exit, failed setup step, health timeout, `worker down` or [idle stop](#idle-stop-and-collection) stops every group.
 - The service port the browser and agents use belongs to the supervisor, which relays every TCP connection, WebSockets included, to a private port the service listens on (`${port}`). Private ports are between 20000 and 23999, below those systems hand out to any program, and a pair of them is reserved for each service, so envs that start together never take each other's.
-- A service with `browser: true` gets the origin `http://<host>:<port>`, where the host is the env id with `-` in place of `_`, then `.<name>.localhost` (`${host}`). Browsers resolve `*.localhost` to loopback and treat it as a secure context, so cookies and storage never mix with another env. Other services' origin is their loopback URL.
+- A service with `browser: true` gets the origin `http://<host>:<port>`, where the host is `<name>-worker-<12 hex>.<name>.localhost` (`${host}`): the env id with `-` in place of `_`, then the name without any trailing `-`. It is a valid hostname, which identity providers such as Keycloak require in redirect URIs. Build redirect URIs, CORS origins and allowed hosts from `${<service>.origin}` or `${host}`, never from `${id}`, and write a pattern that matches them with `-worker-`. Databases, key prefixes and collections are named after `${id}`, with its `_`. Browsers resolve `*.localhost` to loopback and treat it as a secure context, so cookies and storage never mix with another env. Other services' origin is their loopback URL.
 - State lives in `.worker/` at the checkout root, which ignores itself in git:
   - `runtime.json`: id, supervisor pid, `mode` (`development` or `fakes`), status (`starting`, `running`, `stopping`, `stopped`, `failed`), the error that stopped the env, `stoppedBy: "idle"` after an idle stop, `paidServices` (each one's `key` variable and `state`, `real` or `fake`, when the config names some), the idle timeout and `idleSince` (when the last connection closed, `null` while one is open), and each service's port, private port, URL, origin, pid and log.
   - `sets.json`: the data of each mode, from its creation until all of it is removed: id, ports, resources with their URLs and keys, and whether it is [kept](#kept-data); also the checkout it belongs to. Like `runtime.json`, it holds credentials, so only its owner can read it.
@@ -130,18 +130,18 @@ A service must listen on `127.0.0.1` at `${port}`, its private port; `${<service
 
 `command`, `args`, `cwd`, `env` values and `health` accept `${variable}`:
 
-| Variable                | Value                                                                | Available in             |
-| ----------------------- | -------------------------------------------------------------------- | ------------------------ |
-| `${id}`                 | Env id                                                               | setup, services          |
-| `${name}`               | Config `name`                                                        | setup, services          |
-| `${host}`               | Browser host name: env id with `-` for `_`, then `.<name>.localhost` | setup, services          |
-| `${root}`               | Absolute checkout root                                               | install, setup, services |
-| `${<resource>.<value>}` | A value of that [resource](#resources)                               | setup, services          |
-| `${<service>.port}`     | That service's port, fronted by the supervisor                       | setup, services          |
-| `${<service>.url}`      | `http://127.0.0.1:<port>`                                            | setup, services          |
-| `${<service>.origin}`   | Browser origin when `browser: true`, its URL otherwise               | setup, services          |
-| `${port}`               | Private port the service itself listens on                           | services                 |
-| `${url}`, `${origin}`   | `${<service>.url}` and `.origin` of the service itself               | services                 |
+| Variable                | Value                                                        | Available in             |
+| ----------------------- | ------------------------------------------------------------ | ------------------------ |
+| `${id}`                 | Env id                                                       | setup, services          |
+| `${name}`               | Config `name`                                                | setup, services          |
+| `${host}`               | Browser host name, `<name>-worker-<12 hex>.<name>.localhost` | setup, services          |
+| `${root}`               | Absolute checkout root                                       | install, setup, services |
+| `${<resource>.<value>}` | A value of that [resource](#resources)                       | setup, services          |
+| `${<service>.port}`     | That service's port, fronted by the supervisor               | setup, services          |
+| `${<service>.url}`      | `http://127.0.0.1:<port>`                                    | setup, services          |
+| `${<service>.origin}`   | Browser origin when `browser: true`, its URL otherwise       | setup, services          |
+| `${port}`               | Private port the service itself listens on                   | services                 |
+| `${url}`, `${origin}`   | `${<service>.url}` and `.origin` of the service itself       | services                 |
 
 An unknown variable fails validation. Shell variables in string steps use the `$NAME` form.
 

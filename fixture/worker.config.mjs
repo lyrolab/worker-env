@@ -90,7 +90,12 @@ export default {
     web: {
       command: node,
       args: ["server.mjs"],
-      env: { PORT: "${port}", SELF_ORIGIN: "${origin}", API_URL: "${api.url}" },
+      env: {
+        PORT: "${port}",
+        HOST: "${host}",
+        SELF_ORIGIN: "${origin}",
+        API_URL: "${api.url}",
+      },
       browser: true,
     },
     ...(FIXTURE_MODES && {
