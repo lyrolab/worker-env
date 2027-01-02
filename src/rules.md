@@ -7,7 +7,7 @@ You run your env end to end. Nobody else watches it, so when something in it bre
 - Prove a change with tests and typecheck first. They are faster and need no running app.
 - Start an env only to see the UI, QA a flow end to end, or reproduce behavior that only shows at runtime.
 - Run `pnpm worker up`. It is idempotent: when this checkout already runs an env, it prints that env instead of starting another. It prints the URLs.
-- `pnpm worker up` uses real paid services when this machine has their key, and prints `real` or `fake` for each. Real ones cost money: use them to see what users get, never in a loop. Say in your report what was fake.
+- `pnpm worker up` uses real paid services when this machine has their key, and prints `real` or `fake` for each. Use the real ones to see what users get, as often as it helps. Say in your report what was fake.
 - `pnpm worker up --fakes` makes every paid service fake, on a database and cache of its own. Use it for automated journeys; add `--fresh` to empty that data first, for example after a new migration. `pnpm worker up` switches back to your development data, which stays as you left it.
 - Open the printed `(browser)` origin in any browser. Every env has its own origin, so cookies and storage never mix.
 - Logs are in `.worker/`: `<service>.log`, `install.log`, `setup.log`, `supervisor.log`, and `runtime.json` for the ports and status.

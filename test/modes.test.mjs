@@ -740,16 +740,42 @@ describe("a removal in progress", { concurrency: true }, () => {
     assert.equal(mongo.calls("dropDatabase").length, 1)
   })
 
-  test("it goes on when the command that started it is killed", async () => {
+  test("it goes on when Ctrl-C ends the command that started it", async () => {
     const { mongo, env, dir } = await bothKept()
     mongo.hold("dropDatabase")
-    const { child, done } = startWorker(dir, ["down", "--fakes"], env)
+    const options = { detached: true }
+    const { child, done } = startWorker(dir, ["down", "--fakes"], env, options)
     await waitFor(() => mongo.calls("dropDatabase").length)
-    child.kill("SIGKILL")
+    process.kill(-child.pid, "SIGINT")
     await done
     mongo.release()
     await waitFor(() => !readSets(dir).fakes)
     assert.equal(mongo.calls("dropDatabase").length, 1)
+  })
+
+  test("a stopping supervisor is not killed when its record is deleted", async () => {
+    const dir = checkout()
+    const pid = pretendSupervisor(dir, "development")
+    const record = (status) =>
+      writeRuntime(dir, { pid, root: dir, mode: "development", status })
+    try {
+      holdLock(dir, pid)
+      await waitFor(() => liveSupervisor(dir) === pid)
+      record("running")
+      const down = waitingWorker(dir, ["down"], MODES)
+      await down.waits()
+      record("stopping")
+      // Time for the command to read it.
+      await sleep(3000)
+      rmSync(join(dir, ".worker", "runtime.json"))
+      // One that does not react is killed after 30 s.
+      await sleep(33_000)
+      assert.ok(isAlive(pid))
+      process.kill(pid, "SIGKILL")
+      await ok(down.done)
+    } finally {
+      if (isAlive(pid)) process.kill(pid, "SIGKILL")
+    }
   })
 
   for (const [what, mode, status] of [
