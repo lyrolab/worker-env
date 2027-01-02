@@ -369,9 +369,12 @@ function signal(pid, name) {
 // only one that does not react is killed.
 async function stopEnv(root, before, wait) {
   const { pid } = before
+  // By now the record may be deleted, or another env may have replaced it.
+  let last = before
   const record = () => {
     const runtime = readRuntime(root)
-    return runtime?.pid === pid ? runtime : before
+    if (runtime?.pid === pid) last = runtime
+    return last
   }
   signal(pid, "SIGTERM")
   const deadline = Date.now() + 30_000
@@ -381,7 +384,6 @@ async function stopEnv(root, before, wait) {
     else if (Date.now() < deadline) await sleep(100)
     else {
       signal(pid, "SIGKILL")
-      // By now another env may have replaced the record.
       await killGroups(
         Object.values(record().services ?? {}).map(({ pid }) => pid),
       )

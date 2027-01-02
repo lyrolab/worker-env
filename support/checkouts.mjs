@@ -36,10 +36,11 @@ const serviceLogs = (dir) =>
     .map((file) => `\n${file}:\n${readFileSync(file, "utf8").slice(-2000)}`)
     .join("\n")
 
-export function startWorker(cwd, args, env = {}) {
+export function startWorker(cwd, args, env = {}, options = {}) {
   const child = spawn(process.execPath, [bin, ...args], {
     cwd,
     env: { ...process.env, ...env },
+    ...options,
   })
   let stdout = ""
   let stderr = ""
