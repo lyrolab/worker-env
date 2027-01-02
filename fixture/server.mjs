@@ -1,8 +1,15 @@
 import { createHash } from "node:crypto"
 import { createServer } from "node:http"
 
-const { PORT, SELF_ORIGIN, API_URL, FAIL, IMAGES_URL, FIXTURE_IMAGES_KEY } =
-  process.env
+const {
+  PORT,
+  HOST,
+  SELF_ORIGIN,
+  API_URL,
+  FAIL,
+  IMAGES_URL,
+  FIXTURE_IMAGES_KEY,
+} = process.env
 
 if (process.env.DUMP_ENV) console.log(process.env)
 if (FAIL === "start") process.exit(1)
@@ -21,6 +28,11 @@ const routes = {
   "/": async () => ({ app: "fixture", pid: process.pid }),
   "/health": async () => ({ ok: true }),
   "/images": async () => ({ url: IMAGES_URL, key: FIXTURE_IMAGES_KEY }),
+  "/host": async ({ headers }) => ({
+    host: HOST,
+    origin: SELF_ORIGIN,
+    requested: headers.host,
+  }),
   "/self": async () => probe(`${SELF_ORIGIN}/health`),
   "/api": async () => probe(`${API_URL}/health`),
 }
@@ -28,7 +40,9 @@ const routes = {
 const server = createServer(async (request, response) => {
   const route = routes[new URL(request.url, "http://x").pathname]
   response.writeHead(route ? 200 : 404, { "content-type": "application/json" })
-  response.end(JSON.stringify(route ? await route() : { error: "not found" }))
+  response.end(
+    JSON.stringify(route ? await route(request) : { error: "not found" }),
+  )
 })
 
 // A WebSocket that stays open until the client closes it, like an HMR socket.

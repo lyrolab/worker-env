@@ -284,7 +284,9 @@ async function start() {
   sets = readSets(root)
   if (!resumed) saveSet({ id, ready: false, resources: config.resources })
 
-  const host = `${id.replaceAll("_", "-")}.${config.name}.localhost`
+  // Strict URL parsers reject a label with `_` in it or `-` at its end.
+  const domain = config.name.replace(/-+$/, "")
+  const host = `${id.replaceAll("_", "-")}.${domain}.localhost`
   const values = { id, name: config.name, root, host }
   const exposed = {}
   for (const { name, resource } of resources) {

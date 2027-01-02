@@ -226,6 +226,28 @@ createServer()
     assert.equal((await worker(dir, ["down"])).code, 0)
   })
 
+  for (const name of ["my-app", "my-app-", "a".repeat(43)])
+    test(`serves ${name} on a valid hostname and keeps the id's form`, async () => {
+      const dir = checkout()
+      const env = { FIXTURE_NAME: name }
+      const up = await worker(dir, ["up"], env)
+      assert.equal(up.code, 0, up.stderr)
+      const { id, services } = runtime(dir)
+      assert.match(id, new RegExp(`^${name}_worker_[0-9a-f]{12}$`))
+
+      const { origin } = services.web
+      const { host, hostname } = new URL(origin)
+      for (const label of hostname.split("."))
+        assert.match(label, /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/)
+      assert.equal(hostname.split(".")[0], id.replaceAll("_", "-"))
+      assert.deepEqual(await getJson(`${origin}/host`), {
+        host: hostname,
+        origin,
+        requested: host,
+      })
+      assert.equal((await worker(dir, ["down"], env)).code, 0)
+    })
+
   test("concurrent ups in one checkout share one env", async () => {
     const dir = checkout()
     const results = await Promise.all([
